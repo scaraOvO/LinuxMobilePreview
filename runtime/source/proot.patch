@@ -1,0 +1,11 @@
+--- a/src/arch.h
++++ b/src/arch.h
+@@ -156,7 +156,7 @@
+     #define INTERP_PIC_ADDRESS 0x5900000000
+     #define HAS_POKEDATA_WORKAROUND true
+ 
+-    #define HAS_LOADER_32BIT true
++    /* AArch64-only runtime: do not include a 32-bit loader. */
+     #define EXEC_PIC_ADDRESS_32   0x0f000000
+     #define INTERP_PIC_ADDRESS_32 0x1f000000
+ 

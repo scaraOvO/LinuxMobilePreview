@@ -1,11 +1,41 @@
-# DenialDroid — 阶段 0
+# DenialDroid
 
-非官方开源 Android 移植项目：在普通 APK 内运行真实 ARM64 Debian 和 Denial
-官方 Mobile Shell，无 Root、无需刷机、无全系统模拟。此研究版本仅包含
-可行性分析，尚没有运行时 APK；阶段 1 实现独立无 Root Debian 用户空间。
+**非官方 Denial Mobile Android 移植项目。** 目标是无需 Root、无需刷机、
+无需独立 Termux APK，在普通 Android 应用内使用真实 ARM64 Debian 和
+Denial 的官方 Mobile Shell，而不是仿制桌面。这是第 1 阶段 Linux MVP；
+Denial Mobile、Wayland 显示后端和 GPU 加速尚未实现。
 
-- [架构与上游源码研究](ARCHITECTURE.md)
-- [Denial 移植研究](docs/DENIAL-PORT.md)
-- [开发路线图](ROADMAP.md)
+[架构](ARCHITECTURE.md) · [路线图](ROADMAP.md) · [Denial 源码研究](docs/DENIAL-PORT.md) · [构建运行](BUILD.md) · [已知问题](KNOWN-ISSUES.md) · [第三方许可证](THIRD_PARTY.md)
 
-项目 GPL-3.0-only。后续第三方依赖保留各自许可证。
+## Linux MVP 设计
+
+- 原生 ARM64 Android APK、Kotlin 管理界面、真实 PTY 和 ANSI 终端。
+- 内置 NDK ARM64 PRoot + loader + talloc + Android 共享内存，**不依赖 Termux**。
+- 首次启动下载 30.3 MB Debian 13.8 官方 ARM64 根文件系统并核对固定 SHA-256；
+  支持通过 Android 文件选择器离线导入完全相同的官方归档。
+- 真实 Linux user/管理员终端，尝试 APT 配置 Zsh/Zim、Python3、Git、SSH。
+  日志与自检输出只来自实际运行进程，失败显示退出码。
+- 使用 Android 宿主内核，无 QEMU 全系统模拟、AVF、KVM；PRoot 是系统调用
+  路径/UID 兼容层，不是 CPU 模拟器，也不是额外安全边界。
+
+## 安装
+
+从 Prereleases 下载 ARM64 APK，然后由 Android 系统正常侧载安装。
+建议准备 1–2 GiB 以上空间并连接稳定 Wi-Fi。首次启动会尝试下载配置；
+如果网络失败，可以取消并导入已校验的 RootFS，再点击「安装 / 修复环境」。
+「实际运行自检」调用真实 Debian 的 uname/dpkg/apt/bash/python3/zsh，
+不要把主机测试当作手机运行成功。
+
+本版本只允许 Android 12+ ARM64 运行。由于 Android 10+ 的可写目录
+执行限制，MVP targetSdk 为 28；仅侧载，不适用于 Play Store，部分厂商会阻止。
+详见架构和已知问题。请勿使用此实验环境运行不可信程序；不保证额外沙箱隔离。
+
+## 当前项目状态
+
+阶段 0 已完成实际源码研究。阶段 1 的 APK/主机验证状态见对应 Prerelease
+与 [BUILD.md](BUILD.md)。没有 Android 真机就不能宣称 PRoot 已在 Android
+成功执行，不能宣称具备图形桌面、硬件加速或性能达标。
+
+源码采用 GPL-3.0-only；独立第三方组件保留原许可证。见 [LICENSE](LICENSE)
+和 [THIRD_PARTY.md](THIRD_PARTY.md)，本项目与 Denial、Termux、Debian
+或其团队不存在官方隶属关系。

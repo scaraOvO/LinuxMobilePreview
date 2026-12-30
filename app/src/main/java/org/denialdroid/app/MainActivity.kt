@@ -1,0 +1,293 @@
+package org.denialdroid.app
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.inputmethod.InputMethodManager
+import android.widget.*
+import com.termux.terminal.TerminalSession
+import com.termux.terminal.TerminalSessionClient
+import com.termux.view.TerminalView
+import com.termux.view.TerminalViewClient
+import java.io.InputStream
+
+class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
+    private lateinit var fs:RootfsManager
+    private lateinit var runtime:LinuxRuntime
+    private lateinit var status:TextView
+    private lateinit var detail:TextView
+    private lateinit var progress:ProgressBar
+    private lateinit var logView:TextView
+    private lateinit var logScroll:ScrollView
+    private lateinit var terminal:TerminalView
+    private lateinit var startUser:Button
+    private lateinit var startRoot:Button
+    private lateinit var setup:Button
+    private lateinit var check:Button
+    private lateinit var select:Button
+    private lateinit var stop:Button
+    private lateinit var keys:LinearLayout
+    private var session:TerminalSession?=null
+    @Volatile private var worker:Thread?=null
+    private val main=Handler(Looper.getMainLooper())
+    private val textLog=StringBuilder()
+    private var textSize=14
+    private var ctrl=false
+    private var compatible=false
+
+    private fun dp(v:Int)=(v*resources.displayMetrics.density+0.5f).toInt()
+    private fun label(text:String,size:Float,color:Int=Color.WHITE):TextView =
+        TextView(this).apply { this.text=text;textSize=size;setTextColor(color);setPadding(dp(4),dp(4),dp(4),dp(4)) }
+    private fun button(text:String,action:()->Unit):Button=Button(this).apply { this.text=text;isAllCaps=false;setOnClickListener{action()} }
+    private fun row(vararg items:View):LinearLayout=LinearLayout(this).apply {
+        orientation=LinearLayout.HORIZONTAL
+        items.forEach { addView(it,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f)) }
+    }
+
+    override fun onCreate(savedInstanceState:Bundle?) {
+        super.onCreate(savedInstanceState)
+        fs=RootfsManager(this); runtime=LinuxRuntime(this,fs)
+        compatible=Build.VERSION.SDK_INT>=31 && Build.SUPPORTED_ABIS.contains("arm64-v8a")
+        val layout=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            setBackgroundColor(Color.rgb(13,20,32));setPadding(dp(8),dp(8),dp(8),dp(4))
+        }
+        val title=row(label("DenialDroid",24f,Color.rgb(129,214,190)),button("关于 / 日志"){ showInfo() })
+        layout.addView(title)
+        status=label("初始化…",15f);layout.addView(status)
+        detail=label("阶段 1 · Debian ARM64 · 非 Denial 桌面",12f,Color.rgb(180,187,202));layout.addView(detail)
+        progress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { max=100;visibility=View.GONE }
+        layout.addView(progress,LinearLayout.LayoutParams(-1,dp(6)))
+        startUser=button("用户终端"){launch(false)}
+        startRoot=button("管理员终端"){launch(true)}
+        stop=button("停止 / 取消"){stopWork()}
+        layout.addView(row(startUser,startRoot,stop))
+        setup=button("安装 / 修复环境"){installOrSetup()}
+        check=button("实际运行自检"){diagnose()}
+        select=button("导入 RootFS"){chooseArchive()}
+        layout.addView(row(setup,check,select))
+        keys=row(
+            button("Esc"){session?.write("\u001b")},
+            button("Ctrl"){ctrl=!ctrl;append(if(ctrl)"Ctrl 已锁定，下次按键生效" else "Ctrl 已释放")},
+            button("Tab"){session?.write("\t")},
+            button("↑"){session?.write("\u001b[A")},
+            button("↓"){session?.write("\u001b[B")},
+            button("键盘"){keyboard()}
+        ).apply{visibility=View.GONE}
+        layout.addView(keys)
+        logView=label("Linux 进程输出与安装记录。",12f,Color.rgb(200,210,224)).apply {
+            typeface=android.graphics.Typeface.MONOSPACE;setTextIsSelectable(true)
+        }
+        logScroll=ScrollView(this).apply { isFillViewport=true;addView(logView) }
+        layout.addView(logScroll,LinearLayout.LayoutParams(-1,0,1f))
+        terminal=object : TerminalView(this@MainActivity,null) {
+            override fun updateSize() {
+                try { super.updateSize() }
+                catch(e:RuntimeException) { mTermSession=null; mEmulator=null; post { append("PTY 初始化失败：${e.message}"); endSession() } }
+                catch(e:LinkageError) { mTermSession=null; mEmulator=null; post { append("原生 PTY 库加载失败：${e.message}"); endSession() } }
+            }
+        }.apply {
+            visibility=View.GONE
+            setTerminalViewClient(this@MainActivity)
+            setTypeface(android.graphics.Typeface.MONOSPACE)
+            setTextSize(dp(textSize))
+            isFocusableInTouchMode=true
+        }
+        layout.addView(terminal,LinearLayout.LayoutParams(-1,0,1f))
+        setContentView(layout)
+        if(!compatible){
+            status.text="此版本仅支持 Android 12+ 的 ARM64 设备"
+            append("ABI: ${Build.SUPPORTED_ABIS.joinToString()} · Android API ${Build.VERSION.SDK_INT}")
+        } else {
+            refresh()
+            if(!fs.ready) {
+                append("首次启动自动下载 30.3 MB 的固定版本 Debian 13 官方 ARM64 根文件系统。可取消，也可导入同一份已校验文件。")
+                main.postDelayed({if(!fs.ready && worker==null && compatible) installOrSetup()},400)
+            }
+        }
+        controls()
+    }
+
+    private fun append(message:String) {
+        main.post{
+            textLog.append(message).append('\n')
+            if(textLog.length>40000)textLog.delete(0,textLog.length-35000)
+            logView.text=textLog
+            if(logScroll.visibility==View.VISIBLE)logScroll.post{logScroll.fullScroll(View.FOCUS_DOWN)}
+        }
+    }
+    private fun refresh() {
+        if(!compatible){status.text="仅支持 Android 12+ ARM64";return}
+        status.text=when {
+            session!=null -> "Linux 真实终端运行中"
+            worker!=null -> "正在操作 Linux 环境"
+            fs.provisioned -> "Debian 已安装 · 基础工具已配置"
+            fs.ready -> "Debian 已解包 · 基础工具待安装或修复"
+            else -> "等待安装 Debian 13 ARM64"
+        }
+        detail.text="阶段 1 · GPU/Denial Mobile 尚未移植 · 可用存储 ${fs.base.usableSpace/1024/1024} MiB"
+        controls()
+    }
+    private fun controls(){
+        val idle=compatible&&worker==null&&session==null
+        startUser.isEnabled=idle&&fs.ready
+        startRoot.isEnabled=idle&&fs.ready
+        setup.isEnabled=idle
+        select.isEnabled=idle&&!fs.ready
+        check.isEnabled=idle&&fs.ready
+        stop.isEnabled=worker!=null||session!=null
+    }
+    private fun work(label:String,block:()->Unit) {
+        if(!compatible||worker!=null||session!=null)return
+        status.text=label;progress.visibility=View.VISIBLE;progress.isIndeterminate=true
+        worker=Thread({
+            try { block() }
+            catch(e:Exception){ append("操作中断或失败：${e.message ?: e.javaClass.simpleName}") }
+            finally{
+                main.post{worker=null;progress.visibility=View.GONE;refresh()}
+            }
+        },"DenialDroid-Worker").also{it.start()}
+        controls()
+    }
+    private fun installOrSetup(source:InputStream?=null) {
+        work(if(fs.ready)"正在通过 PRoot 配置 Debian" else "安装 Debian 13"){
+            if(!fs.ready)fs.install(source) { message,pct ->
+                main.post { status.text=message;progress.isIndeterminate=false;progress.progress=pct }
+            }
+            runtime.prepare()
+            main.post{status.text="正在执行真实 apt-get（首次配置可能较久）";progress.isIndeterminate=true}
+            val rc=runtime.provision(::append)
+            append(if(rc==0)"基础工具配置完成。可打开用户终端，即使 Zim 网络模块未下载也可使用。"
+                   else "基础包安装退出码 $rc；Debian 已保留。可以先打开管理员终端排查，稍后点击安装/修复。")
+        }
+    }
+    private fun chooseArchive(){
+        val i=Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
+        startActivityForResult(i,100)
+    }
+    @Deprecated("Legacy callback for Android 12+")
+    override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
+        super.onActivityResult(requestCode,resultCode,data)
+        if(requestCode==100&&resultCode==RESULT_OK) {
+            val uri=data?.data?:return
+            try { contentResolver.openInputStream(uri)?.let{installOrSetup(it)} }
+            catch(e:Exception){append("无法读取 RootFS：${e.message}")}
+        }
+    }
+    private fun diagnose(){
+        work("执行实际 Linux 自检"){
+            runtime.prepare()
+            append("=== Linux 自检：以下由 PRoot 中实际运行的 Debian 二进制输出 ===")
+            val rc=runtime.selfTest(::append)
+            append("自检退出码 $rc" + if(rc==0)" · 全部通过" else " · 有未完成项")
+        }
+    }
+    private fun launch(rootMode:Boolean) {
+        if(!fs.ready||session!=null||worker!=null)return
+        // Run account check outside UI, then initialize genuine PTY.
+        work("启动 Linux 终端") {
+            runtime.prepare()
+            if(!rootMode && !runtime.ensureUser(::append))throw IllegalStateException("无法创建 Debian user；请先打开管理员终端查看")
+            val argv=runtime.shell(rootMode)
+            val env=runtime.environment()
+            main.post {
+                try{
+                    session=TerminalSession(runtime.proot.absolutePath,fs.base.absolutePath,argv,env,2000,this)
+                    terminal.visibility=View.VISIBLE
+                    logScroll.visibility=View.GONE
+                    keys.visibility=View.VISIBLE
+                    terminal.attachSession(session!!)
+                    terminal.requestFocus()
+                    keyboard()
+                    refresh()
+                }catch(e:Exception){append("PTY 启动失败：${e.message}");endSession()}
+            }
+        }
+    }
+    private fun stopWork(){
+        if(worker!=null){runtime.cancel();worker?.interrupt();append("取消已请求");return}
+        session?.let {
+            try{it.finishIfRunning()}catch(_:Exception){}
+            // onSessionFinished restores the manager screen.
+            append("已请求停止真实 Linux 终端")
+        }
+    }
+    private fun endSession(){
+        session=null;terminal.mTermSession=null;terminal.mEmulator=null;terminal.visibility=View.GONE;logScroll.visibility=View.VISIBLE;keys.visibility=View.GONE
+        refresh()
+    }
+    private fun keyboard(){
+        terminal.requestFocus()
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(terminal,InputMethodManager.SHOW_IMPLICIT)
+    }
+    private fun showInfo(){
+        AlertDialog.Builder(this)
+            .setTitle("DenialDroid 0.1.0 Alpha")
+            .setMessage("本版本为真实 Linux MVP。使用 Android 内核、ARM64 PRoot 与 Debian 13 glibc。并非 Denial Mobile 桌面；GPU、Wayland、音频仍在移植。\n\nPRoot 并非额外安全沙箱；仅安装可信 Linux 包。\n\n日志可从管理页复制。如网络下载失败，可导入固定 SHA-256 RootFS。")
+            .setPositiveButton("复制日志"){_,_->copy(textLog.toString())}.setNegativeButton("关闭",null).show()
+    }
+    private fun copy(text:String) {
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("DenialDroid",text))
+    }
+    override fun onDestroy(){
+        worker?.interrupt()
+        runtime.cancel()
+        session?.finishIfRunning()
+        super.onDestroy()
+    }
+    // Real terminal callbacks, including touch, Android IME and clipboard.
+    override fun onTextChanged(changedSession:TerminalSession){if(session===changedSession)terminal.onScreenUpdated()}
+    override fun onTitleChanged(changedSession:TerminalSession){}
+    override fun onSessionFinished(finishedSession:TerminalSession){
+        if(session===finishedSession){append("Linux 终端退出码：${finishedSession.exitStatus}");endSession()}
+    }
+    override fun onCopyTextToClipboard(session:TerminalSession,text:String){copy(text)}
+    override fun onPasteTextFromClipboard(session:TerminalSession?){
+        val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val item=clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)
+        if(item!=null)session?.write(item.toString())
+    }
+    override fun onBell(session:TerminalSession){}
+    override fun onColorsChanged(session:TerminalSession){terminal.invalidate()}
+    override fun onTerminalCursorStateChange(state:Boolean){terminal.invalidate()}
+    override fun setTerminalShellPid(session:TerminalSession,pid:Int){append("PRoot 真实进程 PID $pid")}
+    override fun getTerminalCursorStyle():Int?=null
+    override fun onScale(scale:Float):Float{
+        if(scale>1.1f||scale<0.9f){textSize=(textSize+if(scale>1)1 else -1).coerceIn(8,32);terminal.setTextSize(dp(textSize));return 1f};return scale
+    }
+    override fun onSingleTapUp(e:MotionEvent){keyboard()}
+    override fun shouldBackButtonBeMappedToEscape()=false
+    override fun shouldEnforceCharBasedInput()=true
+    override fun shouldUseCtrlSpaceWorkaround()=false
+    override fun isTerminalViewSelected()=session!=null
+    override fun copyModeChanged(copyMode:Boolean){}
+    override fun onKeyDown(keyCode:Int,e:KeyEvent,session:TerminalSession?)=false
+    override fun onKeyUp(keyCode:Int,e:KeyEvent)=false
+    override fun onLongPress(event:MotionEvent)=false
+    override fun readControlKey():Boolean{val was=ctrl; ctrl=false;return was}
+    override fun readAltKey()=false
+    override fun readShiftKey()=false
+    override fun readFnKey()=false
+    override fun onCodePoint(codePoint:Int,ctrlDown:Boolean,session:TerminalSession?)=false
+    override fun onEmulatorSet(){}
+    override fun logError(tag:String,message:String){append("$tag: $message")}
+    override fun logWarn(tag:String,message:String){append("$tag: $message")}
+    override fun logInfo(tag:String,message:String){}
+    override fun logDebug(tag:String,message:String){}
+    override fun logVerbose(tag:String,message:String){}
+    override fun logStackTraceWithMessage(tag:String,message:String,e:Exception){append("$tag: $message · ${e.message}")}
+    override fun logStackTrace(tag:String,e:Exception){append("$tag: ${e.message}")}
+    override fun hasLogLevelDebug()=false
+    override fun hasLogLevelVerbose()=false
+}

@@ -1,0 +1,44 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+android {
+    namespace 'org.denialdroid.app'
+    compileSdk 35
+    buildToolsVersion "35.0.0"
+    defaultConfig {
+        applicationId 'org.denialdroid.app'
+        minSdk 24
+        // Android 10+ disallows exec of writable app-home files for apps
+        // targeting API 29+. This sideload-only MVP deliberately targets 28
+        // and checks Android 12+ at runtime. See ARCHITECTURE.md.
+        targetSdk 28
+        versionCode 1
+        versionName '0.1.0-alpha'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    buildTypes {
+        debug { minifyEnabled false }
+        release { minifyEnabled false }
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+            keepDebugSymbols += ['**/libproot.so', '**/libloader*.so', '**/libtalloc*.so']
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    testOptions { unitTests.returnDefaultValues = true }
+    // Explicit sideload-only target API 28 compatibility; keep all other lint checks.
+    lint { disable 'ExpiredTargetSdkVersion' }
+}
+dependencies {
+    implementation project(':terminal-view')
+    implementation project(':terminal-emulator')
+    implementation 'org.apache.commons:commons-compress:1.27.1'
+    testImplementation 'junit:junit:4.13.2'
+}

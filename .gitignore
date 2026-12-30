@@ -9,3 +9,8 @@ local.properties
 *.tar.gz
 *.zip
 .DS_Store
+# Only reproducible source bundle from runtime is tracked, not build/download scratch.
+/runtime/*
+!/runtime/source/
+!/runtime/source/**
+!/runtime/source/*.tar.gz
