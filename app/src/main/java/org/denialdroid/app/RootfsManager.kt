@@ -56,7 +56,7 @@ class RootfsManager(private val context: Context) {
             check(bytes==EXPECTED_BYTES && actual==SHA256) { "RootFS SHA-256 或长度不匹配；未解包" }
             check(staging.mkdir()) { "无法创建暂存目录" }
             archive.inputStream().buffered().use { input ->
-                RootfsArchive.extractGzip(input,staging.toPath()) { count,size ->
+                RootfsArchive.extractGzip(input,staging.toPath(),copyHardlinks=true) { count,size ->
                     status("解压已校验 RootFS · ${count} 项 · ${size/1024/1024} MiB", 60+(size*37/100_000_000).toInt().coerceIn(0,37))
                 }
             }

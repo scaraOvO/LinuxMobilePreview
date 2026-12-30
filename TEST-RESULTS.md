@@ -47,3 +47,12 @@ Activity 先调用 setTypeface 后调用 setTextSize，必然存在 NPE。
 0.1.1 调换顺序，并加入启动异常日志显示。通过全量 Release 构建、
 5 项 RootFS 测试、相同签名证书与 zipalign 检查。修复后的真机启动
 是否成功，仍待用户反馈。
+
+## 0.1.2 Android 14 RootFS 解包修复
+
+用户确认 0.1.1 已越过启动闪退并进入实际 RootFS 下载/解包，但 Android
+创建 usr/bin/perl5.40.1 -> usr/bin/perl 硬链接失败。0.1.2 在 Android
+始终将归档硬链接复制为相同内容和权限的独立普通文件，不触发 link(2)。
+持久化文件系统仍用 PRoot link2symlink 兼容 apt 需要的来宾硬链接。
+主机以 copyHardlinks=true 解包完整官方 tar，并断言两个 perl 文件可执行、
+内容相同且 inode 独立；5 项测试及 Release 编译通过。待真机继续验证。
