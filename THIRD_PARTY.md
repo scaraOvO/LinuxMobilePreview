@@ -21,3 +21,13 @@ DenialDroid 是非官方项目，不声称与上游官方有关联。
   官方来源镜像工件 URL 与 hash 在 ARCHITECTURE.md / RootfsManager.kt。
 - Denial、iDroid、Termux:X11、PRoot Distro、Mesa 目前为架构研究依据，
   未包含其未经许可的实现/品牌资产，也未将 Flutter 或 Mesa 预构建产物打包。
+
+### 阶段 2
+- Wayland 1.23.1、wayland-protocols 1.40（MIT/Expat），libffi 3.4.8（MIT）：
+  官方原始源码归档、SHA256、许可证与生成协议位于 graphics/vendor/source
+  及 graphics/vendor/protocols。静态链接的原生库可独立重建。
+- weston-simple-shm、wayland-utils 由用户在 Debian 内经 apt 安装，
+  不随 APK 重新分发。名称与真实程序一致，不模拟客户端截图。
+
+- XKB 键盘映射来自自由的 xkeyboard-config 及 libxkbcommon 派生规则；
+  生成器、许可与实际 keymap 位于 graphics/server，详见 KEYMAP-LICENSE.txt。

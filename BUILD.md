@@ -49,3 +49,18 @@ DENIALDROID_TEST_ROOTFS=/path/to/debian13-arm64.tar.gz ./gradlew :app:testDebugU
    原生库，记录崩溃或 ptrace denied。真机结果不能从主机 ELF 对齐推断。
 
 发布前主机验证详见 Prerelease 说明及 TEST-RESULTS.md。
+
+## 阶段 2 图形原生组件
+
+从官方归档重建 libwayland/libffi，再编译 Android JNI：
+
+    ./graphics/vendor/source/build-wayland.sh /path/to/android-ndk-r28c /tmp/denial-wayland-build
+    cp -R /tmp/denial-wayland-build/android-arm64/. graphics/vendor/android-arm64/
+    cp /tmp/denial-wayland-build/protocols/* graphics/vendor/protocols/
+    ./graphics/build-android.sh /path/to/android-ndk-r28c
+    WAYLAND_PREFIX=/tmp/denial-wayland-build/host/prefix ./graphics/server/test-host.sh
+
+详见 graphics/vendor/source/README.md 的实际参数和 host prefix。
+在 Linux host 上运行 graphics/server/test-host.sh，真实 libwayland 协议
+客户端发送 SHM fd 与像素，并验证 xdg-shell、frame callback、touch/pointer。
+设备上再验证 Surface。不要将 host 输出解释为 Android 真机结果。

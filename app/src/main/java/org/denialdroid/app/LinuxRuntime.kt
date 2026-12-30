@@ -31,29 +31,31 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
         "LD_LIBRARY_PATH=${libs.absolutePath}", "ANDROID_ROOT=/system", "ANDROID_DATA=/data"
     )
 
-    fun args(rootMode: Boolean, command: List<String>, useHome: Boolean=true): Array<String> {
+    fun args(rootMode: Boolean, command: List<String>, useHome: Boolean=true, graphicsDir: File?=null): Array<String> {
         val id=if(rootMode) "0:0" else "1000:1000"
         val home=if(rootMode) "/root" else "/home/user"
         val shell=if(File(fs.root,"usr/bin/zsh").exists()) "/usr/bin/zsh" else "/bin/bash"
+        val displayBind=if(graphicsDir!=null) listOf("--bind=${graphicsDir.absolutePath}:/run/user/1000") else emptyList()
+        val displayEnv=if(graphicsDir!=null) listOf("XDG_RUNTIME_DIR=/run/user/1000","WAYLAND_DISPLAY=wayland-0","GDK_BACKEND=wayland","QT_QPA_PLATFORM=wayland") else emptyList()
         return (listOf(proot.absolutePath, "--kill-on-exit", "--link2symlink", "--sysvipc",
             "--change-id=$id", "--rootfs=${fs.root.absolutePath}",
             "--cwd=${if(useHome) home else "/"}",
             "--bind=/dev", "--bind=/proc", "--bind=/sys",
             "--bind=${provision.absolutePath}:/run/denialdroid",
-            "--bind=${shm.absolutePath}:/dev/shm",
+            "--bind=${shm.absolutePath}:/dev/shm") + displayBind + listOf(
             "/usr/bin/env", "-i",
             "HOME=$home", "USER=${if(rootMode) "root" else "user"}", "LOGNAME=${if(rootMode) "root" else "user"}",
             "SHELL=$shell", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "LANG=C.UTF-8", "TERM=xterm-256color", "TMPDIR=/tmp", "DEBIAN_FRONTEND=noninteractive"
-        ) + command).toTypedArray()
+        ) + displayEnv + command).toTypedArray()
     }
     fun shell(rootMode:Boolean): Array<String> =
         args(rootMode,listOf(if(File(fs.root,"usr/bin/zsh").exists()) "/usr/bin/zsh" else "/bin/bash","-l"),
             useHome=rootMode || File(fs.root,"home/user").isDirectory)
 
-    fun run(rootMode:Boolean, command:List<String>, emit:(String)->Unit, useHome:Boolean=true): Int {
+    fun run(rootMode:Boolean, command:List<String>, emit:(String)->Unit, useHome:Boolean=true, graphicsDir:File?=null): Int {
         check(current==null) { "Linux 命令正在执行" }
-        val pb = ProcessBuilder(*args(rootMode,command,useHome)).directory(fs.base).redirectErrorStream(true)
+        val pb = ProcessBuilder(*args(rootMode,command,useHome,graphicsDir)).directory(fs.base).redirectErrorStream(true)
         pb.environment().clear()
         environment().forEach { val p=it.indexOf('=');pb.environment()[it.substring(0,p)]=it.substring(p+1) }
         val p=pb.start();current=p

@@ -2,8 +2,8 @@
 
 **非官方 Denial Mobile Android 移植项目。** 目标是无需 Root、无需刷机、
 无需独立 Termux APK，在普通 Android 应用内使用真实 ARM64 Debian 和
-Denial 的官方 Mobile Shell，而不是仿制桌面。这是第 1 阶段 Linux MVP；
-Denial Mobile、Wayland 显示后端和 GPU 加速尚未实现。
+Denial 的官方 Mobile Shell，而不是仿制桌面。这是第 2 阶段基础图形 Alpha，包含 Linux MVP 与真实 Wayland SHM 图形后端。
+Denial Mobile 和 GPU 加速尚未实现。
 
 [架构](ARCHITECTURE.md) · [路线图](ROADMAP.md) · [Denial 源码研究](docs/DENIAL-PORT.md) · [构建运行](BUILD.md) · [已知问题](KNOWN-ISSUES.md) · [第三方许可证](THIRD_PARTY.md)
 
@@ -29,6 +29,13 @@ Denial Mobile、Wayland 显示后端和 GPU 加速尚未实现。
 本版本只允许 Android 12+ ARM64 运行。由于 Android 10+ 的可写目录
 执行限制，MVP targetSdk 为 28；仅侧载，不适用于 Play Store，部分厂商会阻止。
 详见架构和已知问题。请勿使用此实验环境运行不可信程序；不保证额外沙箱隔离。
+
+## 阶段 2 图形实验
+
+在管理页打开「Wayland 图形测试」，内置 server 通过 Android SurfaceView
+消费真实 Linux Wayland 客户端的 wl_shm buffer；按钮从 Debian APT 安装
+并启动真正的 weston-simple-shm 客户端。该测试程序不是 Denial Mobile。
+参见 [graphics/README.md](graphics/README.md)，真实设备兼容性待确认。
 
 ## 当前项目状态
 

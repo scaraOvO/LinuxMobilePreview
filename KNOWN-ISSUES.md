@@ -1,9 +1,10 @@
 # 已知限制
 
-- 0.1 alpha 没有真实 Android 设备验收，无法保证首次启动、APT、PTY、
+- 0.1 alpha 有 Android 14 首启闪退反馈，0.1.1 修复确定源码错误但尚未收到完整运行验收，无法保证首次启动、APT、PTY、
   SELinux/ptrace/seccomp 或所有不同 OEM 的兼容性。
-- Denial 官方 Mobile Shell、Wayland server、Surface、完整手势、XWayland、
-  GPU 加速/软渲染、音频、通知、Android 应用启动尚未实现。
+- Denial 官方 Mobile Shell、完整手势、XWayland、GPU 加速、音频、通知、
+  Android 应用启动尚未实现。阶段 2 最小 Wayland SHM server 与 Android
+  Surface JNI 仅为图形实验：主机协议测试通过、实际 Android Surface 未验证。
 - 此阶段只是用户空间 runtime 和 terminal，不是 Android 系统替换或启动器。
 - targetSdk 28 的兼容策略不符合 Play 当前分发标准；未来系统或厂商可禁止
   安装/执行，PRoot 层无法获取真实 root 或 kernel capability。

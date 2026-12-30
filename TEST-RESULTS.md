@@ -38,3 +38,26 @@ APT 安装、Python、Zsh 或启动时间，不能宣称在 Android 实际运行
 
 Denial Mobile、真实 Wayland server、Android Surface/GPU 后端、
 XWayland、音频、Android 深度集成、性能优化与指标。
+
+## 0.2.0-alpha 图形 MVP（主机与交叉构建）
+
+- Wayland 1.23.1、libffi 3.4.8 与上游 xdg-shell / text-input-v3 协议
+  成功构建 Android AArch64 PIC 静态库；独立重建官方源码通过。主机实际
+  protocol smoke 验证 registry、sync、wl_shm ARGB 公告和 SCM_RIGHTS 传递。
+- graphics/server/test-host.sh 使用真正独立 libwayland client/server
+  socketpair：普通版和 text-input-v3 版均通过，实际 xdg-shell config/ack、
+  SHM FD、32x24 XRGB buffer 与两种像素颜色 mapping、frame/release、
+  40x30 输出尺寸、touch 和 pointer fallback、unmap。
+- 可选 text-input-v3 的真实协议测试通过：有效 XKB 密封 keymap FD、
+  keyboard focus enter/leave、已提交 enable/disable、精确 Unicode 中文
+  标点与 emoji commit_string/done、正确 serial、未启用/无焦点拒绝。
+  未实现 preedit、delete-surrounding 与物理键盘按键转发。
+- vendor/source 的 Android 交叉链接和 NDK 16 KiB 段对齐验证通过；
+  Android Surface 真机未验证。SO 无 GPU driver 或 Denial Flutter engine。
+- Android 14 真机反馈：0.1.0 首启闪退，0.1.1 已进入真实下载与解包，
+  但 Android 硬链接创建失败。0.1.2 改用内容与权限相同的安全复制，
+  主机完整官方 tar 已按该模式验证。APK 0.2.0 包含两次修复。
+- Stage 2 Release Gradle 构建、同样 5 项 rootfs 单测全部通过；
+  6 个 APK arm64-v8a ELF（新增 libddwayland.so）LOAD align = 0x4000，
+  实际 JNI text 方法已链接。APK v2/v3 签名与 zipalign 校验通过，签名与
+  0.1.x 相同。真实 Android 画面和 Android IME 仍未经验证。

@@ -41,7 +41,7 @@ class RootfsArchiveTest {
         assertEquals("9ecb652be573c707bd41b8b97f2597c2edd52a5ca421b966f5c8fc8a118ba6ed",hash.digest().joinToString(""){"%02x".format(it.toInt() and 255)})
         val root=Files.createTempDirectory("denial-debian")
         try {
-            archiveFile.inputStream().use{RootfsArchive.extractGzip(it,root)}
+            archiveFile.inputStream().use{RootfsArchive.extractGzip(it,root,copyHardlinks=true)}
             for(name in listOf("usr/bin/bash","usr/bin/apt","usr/bin/uname","usr/bin/dpkg")){
                 val f=root.resolve(name)
                 assertTrue(Files.isExecutable(f))
@@ -52,6 +52,12 @@ class RootfsArchiveTest {
                 assertEquals(183,head[18].toInt() and 255) // EM_AARCH64
             }
             assertTrue(Files.isSymbolicLink(root.resolve("bin")))
+            // Real archive carries perl as a hardlink; Android copy mode must keep both usable.
+            val perl=root.resolve("usr/bin/perl")
+            val original=root.resolve("usr/bin/perl5.40.1")
+            assertTrue(Files.isExecutable(perl));assertTrue(Files.isExecutable(original))
+            assertArrayEquals(Files.readAllBytes(original),Files.readAllBytes(perl))
+            assertFalse(Files.isSameFile(original,perl))
             assertTrue(String(Files.readAllBytes(root.resolve("etc/debian_version"))).startsWith("13"))
         } finally {RootfsArchive.deleteTree(root)}
     }

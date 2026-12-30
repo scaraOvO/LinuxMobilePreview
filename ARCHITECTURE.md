@@ -51,7 +51,7 @@ Android Linux kernel on ARM64 (no root, no QEMU, no VM in APK)
   固定提交 c6456e3451089a15330de6fa33c75d47fa1ef247。首次启动下载约 30.3 MB；
   比对 **完整 SHA-256 和字节数** 后才解压，原子提交到私有目录。
 - 解压器在空暂存目录中处理普通文件、目录、硬链及符号链接；禁止路径穿越，
-  延后创建符号链接，避免归档写出私有目录，不恢复真实 setuid 或特殊设备。
+  延后创建符号链接，避免归档写出私有目录，不恢复真实 setuid 或特殊设备。Android 14 真机拒绝硬链接，应用改用核对普通目标内容与权限后的复制方式；来宾 APT 硬链接由 PRoot link2symlink 兼容。
 - PRoot 以 Android 应用 UID 执行，模拟来宾 UID 0 或 1000；app 内管理员
   终端不是 Android root。PRoot 不是额外权限隔离，访客本身与应用同 UID。
 - `PROOT_NO_SECCOMP=1` 只关闭 PRoot 的 seccomp 加速路径，不关闭 Android
@@ -84,3 +84,10 @@ user 伪 UID、PTY 输入和重启保存数据。主机编译、解析实际 Deb
 图形 MVP 独立要求 Surface resize、真实 Wayland client commit、帧显示、
 触摸/输入法、外接和方向切换；GPU 必须实际查询 Vulkan physical device
 和 renderer strings、跑增量渲染和软回退，不能依赖变量猜测。
+
+## 阶段 2 实验实现
+
+参见 [graphics/README.md](graphics/README.md)。真实 Wayland client/server
+通过标准 wl_shm/xdg-shell/seat 协议；Android NDK 通过 ANativeWindow 呈现
+实际缓冲区。该小型 server 是图形兼容性验证用，尚未连接上游 Denial 的
+Rust 窗口管理或 Flutter engine。没有硬件加速实测。

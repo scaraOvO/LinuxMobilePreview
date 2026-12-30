@@ -45,7 +45,7 @@ object RootfsArchive {
         Files.setPosixFilePermissions(path, out)
     }
 
-    fun extractGzip(input: InputStream, target: Path, progress: (Int, Long) -> Unit = { _, _ -> }) {
+    fun extractGzip(input: InputStream, target: Path, copyHardlinks: Boolean = false, progress: (Int, Long) -> Unit = { _, _ -> }) {
         val root = target.toAbsolutePath().normalize()
         require(Files.isDirectory(root, NOFOLLOW_LINKS)) { "Staging directory must exist" }
         require(Files.list(root).use { !it.findAny().isPresent }) { "Staging directory must be empty" }
@@ -113,7 +113,20 @@ object RootfsArchive {
                 if (Files.isRegularFile(real,NOFOLLOW_LINKS)) {
                     directories(root,h.path.parent)
                     require(!Files.exists(h.path,NOFOLLOW_LINKS))
-                    Files.createLink(h.path,real); it.remove(); made = true
+                    // Android SELinux/OEM policies may reject link(2) even inside
+                    // the app's private data. Copy the verified regular target's
+                    // content and permission bits instead, never follow a symlink.
+                    if(copyHardlinks){
+                        val n=Files.size(real);require(n<=MAX_BYTES-total)
+                        Files.newInputStream(real).use{input ->
+                            Files.newOutputStream(h.path,java.nio.file.StandardOpenOption.CREATE_NEW).use { output ->
+                                check(input.copyTo(output)==n){"Truncated hardlink copy"}
+                            }
+                        }
+                        Files.setPosixFilePermissions(h.path,Files.getPosixFilePermissions(real,NOFOLLOW_LINKS))
+                        total+=n
+                    }else Files.createLink(h.path,real)
+                    it.remove(); made = true
                 }
             }
             require(made) { "Unresolved archive hard links" }
