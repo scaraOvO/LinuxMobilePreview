@@ -57,6 +57,22 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
 
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
+        try { buildUi() }
+        catch(e:RuntimeException){ startupError(e) }
+        catch(e:LinkageError){ startupError(e) }
+    }
+
+    private fun startupError(error:Throwable) {
+        android.util.Log.e("DenialDroid","Startup failed",error)
+        val report=error.stackTraceToString()
+        val text=TextView(this).apply{
+            text="DenialDroid 启动失败\n\nAndroid API ${Build.VERSION.SDK_INT}; ABI ${Build.SUPPORTED_ABIS.joinToString()}\n\n$report"
+            setTextColor(Color.WHITE);textSize=12f;setTextIsSelectable(true);setPadding(dp(12),dp(12),dp(12),dp(12))
+        }
+        setContentView(ScrollView(this).apply{addView(text)})
+    }
+
+    private fun buildUi() {
         fs=RootfsManager(this); runtime=LinuxRuntime(this,fs)
         compatible=Build.VERSION.SDK_INT>=31 && Build.SUPPORTED_ABIS.contains("arm64-v8a")
         val layout=LinearLayout(this).apply {
@@ -100,8 +116,9 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         }.apply {
             visibility=View.GONE
             setTerminalViewClient(this@MainActivity)
-            setTypeface(android.graphics.Typeface.MONOSPACE)
+            // TerminalView.setTypeface dereferences mRenderer. setTextSize initializes it.
             setTextSize(dp(textSize))
+            setTypeface(android.graphics.Typeface.MONOSPACE)
             isFocusableInTouchMode=true
         }
         layout.addView(terminal,LinearLayout.LayoutParams(-1,0,1f))
@@ -233,7 +250,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
     }
     private fun showInfo(){
         AlertDialog.Builder(this)
-            .setTitle("DenialDroid 0.1.0 Alpha")
+            .setTitle("DenialDroid 0.1.1 Alpha")
             .setMessage("本版本为真实 Linux MVP。使用 Android 内核、ARM64 PRoot 与 Debian 13 glibc。并非 Denial Mobile 桌面；GPU、Wayland、音频仍在移植。\n\nPRoot 并非额外安全沙箱；仅安装可信 Linux 包。\n\n日志可从管理页复制。如网络下载失败，可导入固定 SHA-256 RootFS。")
             .setPositiveButton("复制日志"){_,_->copy(textLog.toString())}.setNegativeButton("关闭",null).show()
     }
@@ -242,7 +259,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
     }
     override fun onDestroy(){
         worker?.interrupt()
-        runtime.cancel()
+        if(::runtime.isInitialized) runtime.cancel()
         session?.finishIfRunning()
         super.onDestroy()
     }

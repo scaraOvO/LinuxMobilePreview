@@ -38,3 +38,12 @@ APT 安装、Python、Zsh 或启动时间，不能宣称在 Android 实际运行
 
 Denial Mobile、真实 Wayland server、Android Surface/GPU 后端、
 XWayland、音频、Android 深度集成、性能优化与指标。
+
+## 0.1.1 启动修复
+
+用户在 Android 14 真机反馈 0.1.0 在下载界面之前立即闪退。源码定位到
+TerminalView.setTypeface 在 mRenderer 未初始化时访问 mTextSize，而原
+Activity 先调用 setTypeface 后调用 setTextSize，必然存在 NPE。
+0.1.1 调换顺序，并加入启动异常日志显示。通过全量 Release 构建、
+5 项 RootFS 测试、相同签名证书与 zipalign 检查。修复后的真机启动
+是否成功，仍待用户反馈。
