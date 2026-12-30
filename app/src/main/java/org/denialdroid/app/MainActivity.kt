@@ -256,7 +256,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
     }
     private fun showInfo(){
         AlertDialog.Builder(this)
-            .setTitle("DenialDroid 0.3.0 Dev1")
+            .setTitle("DenialDroid 0.3.0 Dev2")
             .setMessage("当前 APK 提供真实 Debian ARM64 与 Wayland 图形实验。上游 Denial frontend 正在源码移植，官方 Mobile Shell 和 GPU 加速尚未接入。\n\nPRoot 并非额外安全沙箱；仅安装可信 Linux 包。\n\n日志可从管理页复制。如网络下载失败，可导入固定 SHA-256 RootFS。")
             .setPositiveButton("复制日志"){_,_->copy(textLog.toString())}.setNegativeButton("关闭",null).show()
     }

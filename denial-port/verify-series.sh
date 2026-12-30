@@ -1,5 +1,5 @@
 #!/bin/sh
-# Apply both patches to a throwaway clone; leave the source checkout untouched.
+# Apply all patches to a throwaway clone; leave the source checkout untouched.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 checkout=${1:?usage: verify-series.sh /path/to/clean/Denial}
@@ -9,7 +9,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 git clone --quiet --shared --no-checkout "$checkout" "$work/denial"
 git -C "$work/denial" checkout --quiet "$base"
-for patch in "$here"/0001-*.patch "$here"/0002-*.patch; do
+for patch in "$here"/0001-*.patch "$here"/0002-*.patch "$here"/0003-*.patch "$here"/0004-*.patch; do
     git -C "$work/denial" apply --check --whitespace=error-all "$patch"
     git -C "$work/denial" apply "$patch"
     echo "Applied: $(basename "$patch")"

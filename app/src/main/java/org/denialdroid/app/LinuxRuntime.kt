@@ -4,6 +4,11 @@ import android.content.Context
 import android.util.Base64
 import java.security.KeyStore
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.TimeUnit
 
 /** Starts actual guest binaries with our bundled ARM64 Android PRoot.
@@ -21,9 +26,26 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
         val loader=File(libs,"libproot_loader.so")
         check(loader.canExecute()) { "ARM64 loader 不可执行" }
         check(fs.ready) { "请先安装 Debian" }
-        context.assets.open("zimfw.zsh").use { input -> File(provision,"zimfw.zsh").outputStream().use { input.copyTo(it) } }
+        installGuestAsset("zimfw.zsh",false)
+        // Real GNU/Linux ARM64 Rust smoke executable and Wayland transport.
+        // The Android process must never System.load() either glibc binary.
+        installGuestAsset("libdenialdroid_present.so",false)
+        installGuestAsset("denial-present-smoke",true)
         fs.updateDns()
         GuestAccounts.ensure(fs.root.toPath())
+    }
+
+    private fun installGuestAsset(name:String,executable:Boolean){
+        val dir=provision.toPath()
+        require(Files.isDirectory(dir,NOFOLLOW_LINKS)){"不安全的来宾准备目录"}
+        val dest=dir.resolve(name)
+        require(!Files.exists(dest,NOFOLLOW_LINKS)||Files.isRegularFile(dest,NOFOLLOW_LINKS)){"不覆盖非普通来宾文件"}
+        val tmp=Files.createTempFile(dir,".denial-asset-",".tmp")
+        try{
+            context.assets.open(name).use{input->Files.newOutputStream(tmp).use{output->input.copyTo(output)}}
+            Files.setPosixFilePermissions(tmp,PosixFilePermissions.fromString(if(executable)"rwxr-xr-x" else "rw-r--r--"))
+            Files.move(tmp,dest,ATOMIC_MOVE,REPLACE_EXISTING)
+        }finally{Files.deleteIfExists(tmp)}
     }
 
     fun environment(): Array<String> = arrayOf(

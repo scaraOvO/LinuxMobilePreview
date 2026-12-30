@@ -40,7 +40,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
     private lateinit var stop:Button
     private lateinit var ime:Button
     private lateinit var clientChoice:Spinner
-    private val clientPrograms=listOf("weston-simple-shm","weston-eventdemo","gtk4-demo")
+    private val clientPrograms=listOf("weston-simple-shm","weston-eventdemo","gtk4-demo","denial-present-smoke")
     private lateinit var graphicsDir:File
     private val main=Handler(Looper.getMainLooper())
     private var handle:Long=0
@@ -79,7 +79,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         layout.addView(status)
         clientChoice=Spinner(this).apply{
             adapter=ArrayAdapter(this@GraphicsActivity,android.R.layout.simple_spinner_dropdown_item,
-                listOf("Weston SHM (真实共享内存测试)","Weston Event Demo (输入测试)","GTK4 Demo (实验，兼容性未知)"))
+                listOf("Weston SHM (真实共享内存测试)","Weston Event Demo (输入测试)","GTK4 Demo (实验，兼容性未知)","Stage 3 原生 Rust 呈现链路自检（不是 Denial 桌面）"))
         }
         layout.addView(clientChoice)
         val buttons=LinearLayout(this)
@@ -211,6 +211,10 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         val chosen=clientPrograms[clientChoice.selectedItemPosition.coerceIn(0,clientPrograms.lastIndex)]
         val packages=if(chosen=="gtk4-demo")"gtk-4-examples wayland-utils" else "weston wayland-utils"
         work{
+            if(chosen=="denial-present-smoke"){
+                append("原生 ARM64 GNU/Linux Rust 测试程序和库已由 APK 安全复制到 guest 准备目录；无需 APT。请选择运行。")
+                return@work
+            }
             append("APT 正在安装 Debian 官方包 $packages…")
             val update=runtime.refreshApt(::append)
             if(update!=0){append("APT 更新退出码 $update");return@work}
@@ -221,12 +225,17 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
     private fun launchClient(){
         val chosen=clientPrograms[clientChoice.selectedItemPosition.coerceIn(0,clientPrograms.lastIndex)]
         work{
-            if(!File(fs.root,"usr/bin/$chosen").canExecute()){
+            val internal=chosen=="denial-present-smoke"
+            if(!internal&&!File(fs.root,"usr/bin/$chosen").canExecute()){
                 append("未安装 $chosen；请先安装真实客户端。");return@work
             }
             check(runtime.ensureUser(::append)){"Debian user 不可用"}
             // For GTK prefer software Cairo baseline, not a claim that GTK/GPU works.
-            val command=if(chosen=="gtk4-demo")listOf("/usr/bin/env","GSK_RENDERER=cairo","/usr/bin/$chosen") else listOf("/usr/bin/$chosen")
+            val command=when {
+                internal->{append("执行真正 ARM64 GNU/Linux Rust 来宾客户端，发送测试色块并等待实际 Wayland frame/release。不是 Denial UI。");listOf("/run/denialdroid/denial-present-smoke")}
+                chosen=="gtk4-demo"->listOf("/usr/bin/env","GSK_RENDERER=cairo","/usr/bin/$chosen")
+                else->listOf("/usr/bin/$chosen")
+            }
             val rc=runtime.run(false,command,::append,true,graphicsDir)
             append("真实客户端退出码 $rc")
         }

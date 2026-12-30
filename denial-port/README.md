@@ -58,3 +58,7 @@ cargo +1.98.0 check --locked --features flutter --bin deniald
 ## 阶段 3B 后续补丁
 
 参见 [HOST-OUTPUT.md](HOST-OUTPUT.md)：`0002-host-output-plan-flutter-launch-boundary.patch` 依次叠加在 0001 上，提供真正的 host-output topology / Surface generation 与真实 Denial Wayland frontend 和 Flutter engine launch 的接口边界。`verify-series.sh` 可在不修改 research checkout 的前提下验证整个系列；`test-host-output.sh` 运行实际 denial-core 的 host output 单测。仍不是已运行的 Android Denial Mobile。
+
+## 阶段 3C 后续补丁
+
+参见 [HOST-GLES.md](HOST-GLES.md)：`0003-host-owned-gles-rgba-readback.patch` 接上真实 Denial 的 framebuffer storage 与 present callback、将真正的 RGBA8 含代际数据交付 `ReadyOutputFrame.host_rgba`，不借用 dummy DMA-BUF。`probe-host-gles.sh` 已真实通过 Mesa llvmpipe EGL/GLES FBO 分配和像素读回验证，完整 deniald type-check 通过。不声称 HostPresented event loop 或 Denial Mobile Shell 已在 Android 上运行。

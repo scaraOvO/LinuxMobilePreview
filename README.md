@@ -41,11 +41,11 @@ Denial 的官方 Mobile Shell，而不是仿制桌面。这是阶段 3 工程预
 
 [真实 Denial 上游补丁](denial-port/README.md) 针对精确提交
 66938f648fd7c24134a5d5785a2374ff64d99d9f，拆分 DRM/seat 与 HostPresented
-frontend 平台路径，并接入真实上游 HostOutputPlan、topology、Surface generation 与 Flutter Launcher EGL/target pool 边界。两个补丁的完整原生 deniald locked Cargo 类型检查均通过，8 项实际聚焦 Rust 单测通过。
+frontend 平台路径，并接入真实上游 HostOutputPlan、topology、Surface generation 与 Flutter Launcher EGL/target pool 边界。四个正版补丁的完整 deniald 编译检查通过，加入真实 host-owned GLES FBO 与实际 RGBA readback、真实 Wayland sink/broker adapter。真实 Mesa 软件 GL 与 C/Rust 协议测试通过。
 [Flutter/Rust 工具链核验](denial-port/toolchain/README.md) 提供官方签名包
 验证及 Rust/NDK 脚本；上游 GNU/Linux ARM64 引擎/AOT 已验证发布签名，
 但 ARM64 引擎包内 ICU 清单与实际数据 hash 不一致。已从官方同版本签名的 x64 引擎包找到 byte-exact ICU 数据，并提供显式、独立候选组合核验脚本；原包仍严格拒绝自动激活。
-HostPresented 尚未接入实际事件循环、输出及 Flutter Shell，因此此版本
+HostPresented 仍需接入实际启动事件循环和 Flutter Shell，因此此版本
 不是已运行的 Denial Mobile。
 
 ## 当前项目状态
@@ -57,3 +57,5 @@ HostPresented 尚未接入实际事件循环、输出及 Flutter Shell，因此�
 源码采用 GPL-3.0-only；独立第三方组件保留原许可证。见 [LICENSE](LICENSE)
 和 [THIRD_PARTY.md](THIRD_PARTY.md)，本项目与 Denial、Termux、Debian
 或其团队不存在官方隶属关系。
+
+Dev2 在 Wayland 图形实验中加入真正 ARM64 GNU/Linux Rust 呈现链路自检（不依赖 APT）。它发送实际共享内存帧并等标准回调；测试色块不是 Denial UI。

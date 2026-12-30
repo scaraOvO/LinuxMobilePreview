@@ -93,3 +93,22 @@ XWayland、音频、Android 深度集成、性能优化与指标。
   独立 native cdylib 工具链 link 与 16KB ELF 检查通过，不是 Denial 本身。
 - 当前 APK 仍是真实 Linux/Wayland MVP；Denial 的 HostPresented 构造器
   尚未接入完整 output/event loop/render/Flutter Shell，不是阶段 3 完成。
+
+## 0.3.0-dev2 工程预览
+
+- 真实 upstream patch 0003：host-owned GLES FBO storage 与实际 Flutter
+  completed RGBA readback；完整 deniald/tests 类型检查通过。真实 Mesa EGL
+  1.5 llvmpipe (LLVM 19.1.7) 分配 FBO、绘制并读取精确 2x2 RGBA，正向行
+  转换测试 PASS。软件渲染实测不是硬件加速。
+- patch 0004：实际 Denial HostPresenter 与真实 Wayland guest sink 分离
+  拓扑 epoch、帧 serial、buffer retirement；完整 locked Cargo check
+  flutter,host-presented + tests PASS (2m25s)。未实际启动 Denial。
+- 真正 Linux guest Wayland sink 与 Rust FFI wrapper 主机协议测试通过，
+  实际 RGBA 转换、xdg configure/ack、frame/release、resize、
+  stale epoch 拒绝。GNU ARM64 sink 和 Rust 客户端原生交叉编译，64KiB
+  ELF 对齐，glibc ABI。客户端作为开发自检资产而非 Android JNI 库。
+- APK Dev2 Release 构建、11 项 RootFS/账户/APT 测试、签名与 zipalign
+  通过。设备可在「Wayland 图形测试」中选择无需 APT 的 Stage3 原生 Rust
+  呈现自检。自检的实际色块是 Wayland 客户端测试数据，不是 Denial 桌面。
+- 当前 Denial HostPresented startup/event-loop、输入桥完整连接及官方 Flutter
+  Shell 仍未在 Android 运行，阶段 3 尚未完成。
