@@ -1,0 +1,524 @@
+diff --git a/compositor/src/bin/deniald/startup.rs b/compositor/src/bin/deniald/startup.rs
+index 123025d..a666446 100644
+--- a/compositor/src/bin/deniald/startup.rs
++++ b/compositor/src/bin/deniald/startup.rs
+@@ -551,10 +551,12 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
+         let mut frontend = wayland_frontend::WaylandFrontend::new(
+             event_loop,
+             &snapshot,
+-            session.clone(),
+-            &seat_name,
+-            drm_fd.clone(),
+-            render_fd.clone(),
++            wayland_frontend::FrontendPlatform::Drm {
++                session: session.clone(),
++                seat_name: seat_name.clone(),
++                display_device: drm_fd.clone(),
++                render_device: render_fd.clone(),
++            },
+             wayland_frontend::FrontendConfig {
+                 xwayland_enabled: options.xwayland,
+                 work_area: options.work_area.clone(),
+diff --git a/compositor/src/bin/deniald/wayland_frontend.rs b/compositor/src/bin/deniald/wayland_frontend.rs
+index 91c2ed4..5f89b61 100644
+--- a/compositor/src/bin/deniald/wayland_frontend.rs
++++ b/compositor/src/bin/deniald/wayland_frontend.rs
+@@ -216,7 +216,9 @@ mod screencopy;
+ mod security_context;
+ #[path = "wayland_frontend/startup.rs"]
+ mod startup;
+-pub(crate) use startup::FrontendConfig;
++pub(crate) use startup::{FrontendConfig, FrontendPlatform};
++#[path = "wayland_frontend/platform_policy.rs"]
++mod platform_policy;
+ #[path = "wayland_frontend/subsurface_position.rs"]
+ mod subsurface_position;
+ #[path = "wayland_frontend/surface_pipeline.rs"]
+@@ -531,8 +533,19 @@ fn cursor_position_for_modality(pointer_visible: bool, position: (f64, f64)) ->
+ #[path = "wayland_frontend/output_metadata.rs"]
+ mod output_metadata;
+ 
++/// Linux hardware input resources live and are suspended together. A host
++/// backend leaves this absent and supplies input through the existing seat
++/// router; the logical Wayland seat and application focus remain unchanged.
++struct NativeSeat {
++    session: LibSeatSession,
++    libinput: smithay::reexports::input::Libinput,
++    input_rescan: input_hotplug::InputRescan,
++}
++
+ pub(super) struct WaylandFrontend {
+-    output_metadata_device: DrmDeviceFd,
++    output_metadata_device: Option<DrmDeviceFd>,
++    dmabuf_enabled: bool,
++    renderer_initialized: bool,
+     socket_name: OsString,
+     client_budget: Arc<WaylandClientBudget>,
+     loop_handle: LoopHandle<'static, RuntimeState>,
+@@ -722,10 +735,8 @@ pub(super) struct WaylandFrontend {
+     wlr_data_control_state: WlrDataControlState,
+     pub popups: PopupManager,
+     pub seat: Seat<RuntimeState>,
+-    session: LibSeatSession,
++    native_seat: Option<NativeSeat>,
+     layer_shell_state: WlrLayerShellState,
+-    libinput: smithay::reexports::input::Libinput,
+-    input_rescan: input_hotplug::InputRescan,
+     pub(super) settings: SettingsManager,
+     pub(super) shortcuts: ShortcutManager,
+     pub(super) keyboard_layout_names: Vec<String>,
+diff --git a/compositor/src/bin/deniald/wayland_frontend/headset_lease.rs b/compositor/src/bin/deniald/wayland_frontend/headset_lease.rs
+index e38b0d6..ca9bcb2 100644
+--- a/compositor/src/bin/deniald/wayland_frontend/headset_lease.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/headset_lease.rs
+@@ -41,19 +41,21 @@ struct Offer {
+ }
+ 
+ impl HeadsetLeases {
+-    pub(super) fn new(display: &DisplayHandle, device: &DrmDeviceFd) -> Self {
+-        let protocol = DrmNode::from_file(device)
+-            .map_err(|error| error.to_string())
+-            .and_then(|node| {
+-                DrmLeaseState::new_with_filter::<RuntimeState, _>(
+-                    display,
+-                    &node,
+-                    security_context::is_unsandboxed_client,
+-                )
++    pub(super) fn new(display: &DisplayHandle, device: Option<&DrmDeviceFd>) -> Self {
++        let protocol = device.and_then(|device| {
++            DrmNode::from_file(device)
+                 .map_err(|error| error.to_string())
+-            })
+-            .inspect_err(|error| warn!(%error, "VR headsets cannot be leased"))
+-            .ok();
++                .and_then(|node| {
++                    DrmLeaseState::new_with_filter::<RuntimeState, _>(
++                        display,
++                        &node,
++                        security_context::is_unsandboxed_client,
++                    )
++                    .map_err(|error| error.to_string())
++                })
++                .inspect_err(|error| warn!(%error, "VR headsets cannot be leased"))
++                .ok()
++        });
+         Self {
+             protocol,
+             seen: Vec::new(),
+diff --git a/compositor/src/bin/deniald/wayland_frontend/input.rs b/compositor/src/bin/deniald/wayland_frontend/input.rs
+index 2f7bf07..9d75db5 100644
+--- a/compositor/src/bin/deniald/wayland_frontend/input.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/input.rs
+@@ -2195,12 +2195,17 @@ pub(in super::super) fn init_libinput(
+ 
+ impl WaylandFrontend {
+     pub(in super::super) fn suspend_input_session(&mut self) {
+-        self.libinput.suspend();
++        if let Some(native) = self.native_seat.as_mut() {
++            native.libinput.suspend();
++        }
+     }
+ 
+     pub(in super::super) fn resume_input_session(&mut self) -> Result<(), &'static str> {
+-        self.input_rescan.request();
+-        self.libinput
++        let Some(native) = self.native_seat.as_mut() else {
++            return Ok(());
++        };
++        native.input_rescan.request();
++        native.libinput
+             .resume()
+             .map_err(|()| "libinput rejected session resume")
+     }
+@@ -3731,9 +3736,12 @@ fn execute_shortcut_disposition_at(
+         ShortcutDisposition::RequestVtSwitch(vt) => {
+             let result = if let Some(frontend) = state.wayland.as_mut() {
+                 frontend
+-                    .session
+-                    .change_vt(vt)
+-                    .map_err(|error| error.to_string())
++                    .native_seat
++                    .as_mut()
++                    .ok_or_else(|| "Host-presented frontend has no virtual terminal".to_owned())
++                    .and_then(|native| {
++                        native.session.change_vt(vt).map_err(|error| error.to_string())
++                    })
+             } else {
+                 Err("Wayland frontend is unavailable".to_owned())
+             };
+diff --git a/compositor/src/bin/deniald/wayland_frontend/platform_policy.rs b/compositor/src/bin/deniald/wayland_frontend/platform_policy.rs
+new file mode 100644
+index 0000000..827812b
+--- /dev/null
++++ b/compositor/src/bin/deniald/wayland_frontend/platform_policy.rs
+@@ -0,0 +1,81 @@
++//! Hardware capability selection shared by the actual frontend and its
++//! focused no-device tests. Absence of a device must not trigger a probe.
++
++pub(super) fn select_syncobj_device<'a, T>(
++    render_device: Option<&'a T>,
++    display_device: Option<&'a T>,
++    mut supports: impl FnMut(&T) -> bool,
++) -> Option<&'a T> {
++    if let Some(render_device) = render_device
++        && supports(render_device)
++    {
++        Some(render_device)
++    } else if let Some(display_device) = display_device
++        && supports(display_device)
++    {
++        Some(display_device)
++    } else {
++        None
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::select_syncobj_device;
++
++    #[test]
++    fn preserves_drm_render_first_order_and_implicit_fallback() {
++        for (render_capable, display_capable, expected) in [
++            (true, true, Some("render")),
++            (true, false, Some("render")),
++            (false, true, Some("display")),
++            (false, false, None),
++        ] {
++            let render = ("render", render_capable);
++            let display = ("display", display_capable);
++            let mut probes = Vec::new();
++            let chosen = select_syncobj_device(Some(&render), Some(&display), |candidate| {
++                probes.push(candidate.0);
++                candidate.1
++            });
++            assert_eq!(chosen.map(|candidate| candidate.0), expected);
++            assert_eq!(
++                probes,
++                if render_capable {
++                    vec!["render"]
++                } else {
++                    vec!["render", "display"]
++                }
++            );
++        }
++    }
++
++    #[test]
++    fn same_device_selection_is_unchanged() {
++        for capable in [true, false] {
++            let selected = select_syncobj_device(Some(&capable), Some(&capable), |device| *device);
++            assert_eq!(selected, capable.then_some(&capable));
++        }
++    }
++
++    #[test]
++    fn host_without_drm_does_not_probe_or_advertise_syncobj() {
++        let selected =
++            select_syncobj_device::<bool>(None, None, |_| panic!("no hardware may be probed"));
++        assert_eq!(selected, None);
++    }
++
++    #[test]
++    fn either_standalone_device_is_used_only_when_capable() {
++        for capable in [true, false] {
++            assert_eq!(
++                select_syncobj_device(Some(&capable), None, |device| *device),
++                capable.then_some(&capable)
++            );
++            assert_eq!(
++                select_syncobj_device(None, Some(&capable), |device| *device),
++                capable.then_some(&capable)
++            );
++        }
++    }
++}
+diff --git a/compositor/src/bin/deniald/wayland_frontend/startup.rs b/compositor/src/bin/deniald/wayland_frontend/startup.rs
+index 53da0a6..7a61ca6 100644
+--- a/compositor/src/bin/deniald/wayland_frontend/startup.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/startup.rs
+@@ -1,6 +1,7 @@
+ //! Wayland protocol globals, seat construction, and listener startup.
+ 
+ use super::*;
++use super::platform_policy::select_syncobj_device;
+ 
+ /// Largest outgoing buffer per client: several seconds of 1000 Hz input.
+ const CLIENT_MAX_BUFFER_BYTES: usize = 1024 * 1024;
+@@ -14,14 +15,40 @@ pub(crate) struct FrontendConfig {
+     pub(crate) shortcuts: ShortcutManager,
+ }
+ 
++/// The platform supplies presentation and native-input capabilities, not
++/// the Wayland scene. HostPresented deliberately advertises only SHM until
++/// its destination renderer has a real external-buffer import path.
++pub(crate) enum FrontendPlatform {
++    Drm {
++        session: LibSeatSession,
++        seat_name: String,
++        display_device: DrmDeviceFd,
++        render_device: DrmDeviceFd,
++    },
++    // The host output/event loop is a subsequent adapter. No CLI path silently
++    // selects this mode, and it must not be mistaken for a runnable backend.
++    #[allow(dead_code)]
++    HostPresented,
++}
++
++impl FrontendPlatform {
++    fn devices(&self) -> (Option<&DrmDeviceFd>, Option<&DrmDeviceFd>) {
++        match self {
++            Self::Drm {
++                display_device,
++                render_device,
++                ..
++            } => (Some(display_device), Some(render_device)),
++            Self::HostPresented => (None, None),
++        }
++    }
++}
++
+ impl WaylandFrontend {
+     pub fn new(
+         event_loop: &mut EventLoop<'static, RuntimeState>,
+         snapshot: &TopologySnapshot,
+-        session: LibSeatSession,
+-        seat_name: &str,
+-        display_device: DrmDeviceFd,
+-        render_device: DrmDeviceFd,
++        platform: FrontendPlatform,
+         config: FrontendConfig,
+     ) -> Result<Self, Box<dyn Error>> {
+         let FrontendConfig {
+@@ -31,6 +58,7 @@ impl WaylandFrontend {
+             settings,
+             shortcuts,
+         } = config;
++        let (display_device, render_device) = platform.devices();
+         let display = Display::<RuntimeState>::new()?;
+         let display_handle = display.handle();
+         // A 1000 Hz mouse sends about 16 KiB of motion events a second. The
+@@ -93,7 +121,7 @@ impl WaylandFrontend {
+         // Syncobjs belong on a capable render device, which can be separate
+         // from the KMS device. Keep the display device as a fallback only.
+         let syncobj_device =
+-            select_syncobj_device(&render_device, &display_device, supports_syncobj_eventfd);
++            select_syncobj_device(render_device, display_device, supports_syncobj_eventfd);
+         let drm_syncobj_state = if let Some(syncobj_device) = syncobj_device {
+             info!("advertising linux-drm-syncobj-v1 explicit synchronization");
+             Some(DrmSyncobjState::new::<RuntimeState>(
+@@ -101,10 +129,12 @@ impl WaylandFrontend {
+                 syncobj_device.clone(),
+             ))
+         } else {
+-            warn!("DRM syncobj eventfd is unavailable; retaining implicit DMA-BUF synchronization");
++            if render_device.is_some() || display_device.is_some() {
++                warn!("DRM syncobj eventfd is unavailable; retaining implicit DMA-BUF synchronization");
++            }
+             None
+         };
+-        let headset_leases = headset_lease::HeadsetLeases::new(&display_handle, &display_device);
++        let headset_leases = headset_lease::HeadsetLeases::new(&display_handle, display_device);
+         let output_manager_state =
+             OutputManagerState::new_with_xdg_output::<RuntimeState>(&display_handle);
+         let data_device_state = DataDeviceState::new::<RuntimeState>(&display_handle);
+@@ -199,7 +229,9 @@ impl WaylandFrontend {
+             let output = Output::new(
+                 spec.name.clone(),
+                 output_metadata::resolve(
+-                    output_metadata::read(&display_device, spec.id, &spec.name),
++                    display_device.and_then(|device| {
++                        output_metadata::read(device, spec.id, &spec.name)
++                    }),
+                     None,
+                     &spec.name,
+                 ),
+@@ -268,10 +300,30 @@ impl WaylandFrontend {
+                 "loaded saved window placements"
+             );
+         }
+-        let libinput = init_libinput(event_loop, session.clone(), seat_name)?;
+-        let input_rescan = super::input_hotplug::init(event_loop, &session)?;
++        let output_metadata_device = display_device.cloned();
++        let dmabuf_enabled = render_device.is_some();
++        let shm_snapshot_pool = Arc::new(match render_device {
++            Some(device) => ShmSnapshotPool::new_for_device(device.clone()),
++            None => ShmSnapshotPool::new(),
++        });
++        let native_seat = match platform {
++            FrontendPlatform::Drm {
++                session, seat_name, ..
++            } => {
++                let libinput = init_libinput(event_loop, session.clone(), &seat_name)?;
++                let input_rescan = super::input_hotplug::init(event_loop, &session)?;
++                Some(NativeSeat {
++                    session,
++                    libinput,
++                    input_rescan,
++                })
++            }
++            FrontendPlatform::HostPresented => None,
++        };
+         let mut frontend = Self {
+-            output_metadata_device: display_device,
++            output_metadata_device,
++            dmabuf_enabled,
++            renderer_initialized: false,
+             socket_name,
+             client_budget,
+             loop_handle,
+@@ -303,7 +355,7 @@ impl WaylandFrontend {
+             destroyed_buffers_unpruned: false,
+             dmabuf_bindings_dirty: false,
+             surfaces: SurfaceTable::new(),
+-            shm_snapshot_pool: Arc::new(ShmSnapshotPool::new_for_device(render_device.clone())),
++            shm_snapshot_pool,
+             shm_snapshot_bytes: 0,
+             shm_snapshot_budget_bytes,
+             next_shm_revision: 1,
+@@ -419,10 +471,8 @@ impl WaylandFrontend {
+             wlr_data_control_state,
+             popups,
+             seat,
+-            session,
++            native_seat,
+             layer_shell_state,
+-            libinput,
+-            input_rescan,
+             settings,
+             shortcuts,
+             keyboard_layout_names,
+@@ -482,57 +532,15 @@ impl WaylandFrontend {
+     }
+ }
+ 
+-fn select_syncobj_device<'a, T>(
+-    render_device: &'a T,
+-    display_device: &'a T,
+-    mut supports: impl FnMut(&T) -> bool,
+-) -> Option<&'a T> {
+-    if supports(render_device) {
+-        Some(render_device)
+-    } else if supports(display_device) {
+-        Some(display_device)
+-    } else {
+-        None
+-    }
+-}
+-
+ #[cfg(test)]
+ mod tests {
+-    use super::select_syncobj_device;
+-
+-    #[test]
+-    fn syncobj_device_prefers_capable_render_then_capable_display() {
+-        for (render_capable, display_capable, expected) in [
+-            (true, true, Some("render")),
+-            (true, false, Some("render")),
+-            (false, true, Some("display")),
+-            (false, false, None),
+-        ] {
+-            let render = ("render", render_capable);
+-            let display = ("display", display_capable);
+-            let mut probes = Vec::new();
+-            let selected = select_syncobj_device(&render, &display, |device| {
+-                probes.push(device.0);
+-                device.1
+-            });
+-            assert_eq!(selected.map(|device| device.0), expected);
+-            // A capable render device needs no display-device probe.
+-            assert_eq!(
+-                probes,
+-                if render_capable {
+-                    vec!["render"]
+-                } else {
+-                    vec!["render", "display"]
+-                }
+-            );
+-        }
+-    }
++    use super::FrontendPlatform;
+ 
+     #[test]
+-    fn syncobj_device_preserves_same_device_selection_and_implicit_fallback() {
+-        for capable in [true, false] {
+-            let selected = select_syncobj_device(&capable, &capable, |device| *device);
+-            assert_eq!(selected, capable.then_some(&capable));
+-        }
++    fn host_presentation_has_no_native_device() {
++        let platform = FrontendPlatform::HostPresented;
++        let (display, render) = platform.devices();
++        assert!(display.is_none());
++        assert!(render.is_none());
+     }
+ }
+diff --git a/compositor/src/bin/deniald/wayland_frontend/surface_pipeline.rs b/compositor/src/bin/deniald/wayland_frontend/surface_pipeline.rs
+index 0fdd3ff..3717ec9 100644
+--- a/compositor/src/bin/deniald/wayland_frontend/surface_pipeline.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/surface_pipeline.rs
+@@ -1152,11 +1152,19 @@ impl WaylandFrontend {
+     }
+ 
+     pub fn init_renderer(&mut self, renderer: &mut GlesRenderer) -> Result<(), Box<dyn Error>> {
+-        if self.dmabuf_global.is_some() {
++        if self.renderer_initialized || self.dmabuf_global.is_some() {
+             return Ok(());
+         }
+ 
+         self.init_screencopy_worker(renderer)?;
++        if !self.dmabuf_enabled {
++            // A host-presented surface is not a Linux DRM render node. Keep
++            // screencopy SHM-only too; do not publish guessed DMA-BUF formats.
++            self.set_screencopy_dmabuf_formats(Default::default(), None);
++            self.renderer_initialized = true;
++            info!("host-presented Wayland frontend uses shared-memory client buffers");
++            return Ok(());
++        }
+ 
+         let render_node = match EGLDevice::device_for_display(renderer.egl_context().display())
+             .and_then(|device| device.try_get_render_node())
+@@ -1192,6 +1200,7 @@ impl WaylandFrontend {
+                 .create_global::<RuntimeState>(&self.display_handle, formats)
+         };
+         self.dmabuf_global = Some(global);
++        self.renderer_initialized = true;
+         Ok(())
+     }
+ 
+@@ -1254,6 +1263,10 @@ impl WaylandFrontend {
+     /// fails to import shows nothing and is logged once, like any buffer whose
+     /// import fails later (#254).
+     pub(super) fn queue_dmabuf_import(&mut self, dmabuf: Dmabuf, notifier: ImportNotifier) {
++        if !self.dmabuf_enabled {
++            notifier.failed();
++            return;
++        }
+         if dmabuf_import_queue_has_capacity(self.pending_dmabuf_imports.len()) {
+             self.pending_dmabuf_imports.push((dmabuf, notifier));
+             return;
+diff --git a/compositor/src/bin/deniald/wayland_frontend/topology.rs b/compositor/src/bin/deniald/wayland_frontend/topology.rs
+index 56fcf23..639702e 100644
+--- a/compositor/src/bin/deniald/wayland_frontend/topology.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/topology.rs
+@@ -216,7 +216,9 @@ impl WaylandFrontend {
+     /// EDID or a different monitor on the same connector).
+     pub fn output_metadata_changed(&self) -> bool {
+         self.outputs.iter().any(|entry| {
+-            output_metadata::read(&self.output_metadata_device, entry.id, &entry.connector)
++            self.output_metadata_device
++                .as_ref()
++                .and_then(|device| output_metadata::read(device, entry.id, &entry.connector))
+                 .is_some_and(|native| {
+                     !output_metadata::same(&entry.output.physical_properties(), &native)
+                 })
+@@ -287,7 +289,9 @@ impl WaylandFrontend {
+                 (
+                     spec.id,
+                     output_metadata::resolve(
+-                        output_metadata::read(&self.output_metadata_device, spec.id, &spec.name),
++                        self.output_metadata_device
++                            .as_ref()
++                            .and_then(|device| output_metadata::read(device, spec.id, &spec.name)),
+                         self.outputs
+                             .iter()
+                             .find(|entry| entry.id == spec.id && entry.connector == spec.name)

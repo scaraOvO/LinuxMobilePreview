@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "flutter": {
+    "repository": "https://github.com/denialwm/flutter.git",
+    "branch": "denial/3.50.3",
+    "revision": "d427f684692103d52943240a392c0d009e91987c",
+    "upstream_revision": "493b58a7f990b9f69491a0116208c713946ece77"
+  },
+  "skia": {
+    "repository": "https://skia.googlesource.com/skia.git",
+    "revision": "0e5d8d1be81b22f5529a41cf4810dd89b63527ba",
+    "upstream_revision": "0e5d8d1be81b22f5529a41cf4810dd89b63527ba"
+  },
+  "depot_tools": {
+    "repository": "https://chromium.googlesource.com/chromium/tools/depot_tools.git",
+    "revision": "580b4ff3f5cd0dcaa2eacda28cefe0f45320e8f7"
+  }
+}

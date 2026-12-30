@@ -1,0 +1,29 @@
+{
+  "release": "v0.7.14",
+  "version": "0.7.14-1",
+  "source_revision": "66938f648fd7c24134a5d5785a2374ff64d99d9f",
+  "rust_version": "1.98.0",
+  "signing_primary_fingerprint": "AE4108FA5E91E26BE0EE331E0F5B3AD16E023091",
+  "source_lock_sha256": "c9b17d39c5a3ba7cda944a05aac751870b97d6b0270742e081701209a6690771",
+  "engine_sha256": "6dff996a8a78365c8e77270e555d80f7720e9e808d69a46f9177f72a43f6fe2e",
+  "engine_abi": "3.50.3.denial1",
+  "assets": [
+    {
+      "file": "denial-flutter-engine_0.7.14-1_arm64.deb",
+      "sha256": "702e1243b20844c034a23b5f6285c4acd55f11e0a5827f8446e0516632549bbb"
+    },
+    {
+      "file": "denial_0.7.14-1_arm64.deb",
+      "sha256": "d59c0efa6c1a758b9e551ea13bece36ad19c77a4d17031bf9fe02980ed4e4418"
+    }
+  ],
+  "icu_manifest_sha256": "325a86063d26334c2eabe1743cea073b612540fbf3d8fc2ef0b5708e3763a8c7",
+  "icu_signed_deb_sha256": "319501bd0fdf9c9cb9926c0d0fd64ed95961118af700fbb4342981f088e73e8c",
+  "icu_alternate": {
+    "file": "denial-flutter-engine_0.7.14-1_amd64.deb",
+    "sha256": "756aed77fa844320594995f4baf009931cd41078f3b4a9e9ceea4b85c0b74908",
+    "architecture": "amd64",
+    "engine_sha256": "3e2e7b31fa1cc28bc967a08bead9002a33e780ea30933d686ff11cf66dba6ad8",
+    "icu_bytes": 864880
+  }
+}

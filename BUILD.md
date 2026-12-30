@@ -64,3 +64,12 @@ DENIALDROID_TEST_ROOTFS=/path/to/debian13-arm64.tar.gz ./gradlew :app:testDebugU
 在 Linux host 上运行 graphics/server/test-host.sh，真实 libwayland 协议
 客户端发送 SHM fd 与像素，并验证 xdg-shell、frame callback、touch/pointer。
 设备上再验证 Surface。不要将 host 输出解释为 Android 真机结果。
+
+## 阶段 3 工程源码
+
+见 denial-port/README.md、denial-port/BUILD-RESULTS.md 及
+denial-port/toolchain/README.md。使用精确上游 commit、真实 Cargo.lock、
+Rust 1.98.0、真实 native development libraries。已验证整 bin deniald
+Cargo check，尚未链接和运行 Android/Flutter。阶段 3 源文件不是 APK 的
+图形引擎，也不假称完成第三阶段。
+

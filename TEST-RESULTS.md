@@ -72,3 +72,24 @@ XWayland、音频、Android 深度集成、性能优化与指标。
 和 UID/GID 冲突；使用上游 proot-distro 的 -L，link2symlink 按默认路径策略。
 3 项账户测试 + 原 5 项 RootFS 测试通过，真实官方 RootFS 包含账户初始化测试。
 0.2.1 Release 构建、同证书 APK 签名及 16KB zipalign 验证通过。
+
+## 0.3.0-dev1：阶段 3 源码工程预览及 APT 修正
+
+- Android 14 真机报告 APT 已获取 InRelease/读取包列表，但 HTTP trixie-updates
+  和 trixie-security 元数据过期。真实 Debian 程序已运行。
+- 云端于 2026-12-30 22:12 UTC 直接读取官方 HTTPS InRelease，updates/security
+  发布日期为当天；Valid-Until 分别为 2027-01-06 20:32:51/22:03:16 UTC。
+  不能把用户端旧缓存当作官方源长期过期。Dev1 仅修改原官方 URI 为 HTTPS，
+  以 Android 系统 CA 建立初始信任、刷新旧签名索引、备用官方镜像，并保留
+  签名、TLS、日期和有效期验证。未在 Android 真机验证修复。
+- 新增 3 项 APT 源安全策略测试，共 11 项 rootfs/账户/APT 主机单测通过；
+  源切换保留 Signed-By、不覆盖未知源、不关闭 Valid-Until。
+- 真实上游 Denial patch 0001 对精确 upstream HEAD 通过严格 apply-check；
+  Rust 1.98.0 的 4 项实际平台策略测试、4 项真实 host_output 测试通过。两补丁顺序 apply-check 通过，两次完整上游
+  cargo check --locked --features flutter --bin deniald 通过（含 tests 类型检查）。
+  GNU/Linux 原生 dev 依赖是实际 Debian 包，未捏造设备/驱动。
+- 官方 ARM64 engine/deniald/AOT 发布签名与包 SHA256 通过，但 engine 内
+  ICU 数据 manifest/hash 不一致，严格核验不自动激活；另从官方签名同版本 x64 包找到了 byte-exact 的架构无关 ICU 数据，候选独立副本的静态校验通过。Rust 1.98.0/NDK arm64
+  独立 native cdylib 工具链 link 与 16KB ELF 检查通过，不是 Denial 本身。
+- 当前 APK 仍是真实 Linux/Wayland MVP；Denial 的 HostPresented 构造器
+  尚未接入完整 output/event loop/render/Flutter Shell，不是阶段 3 完成。

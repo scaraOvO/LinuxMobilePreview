@@ -1,6 +1,8 @@
 package org.denialdroid.app
 
 import android.content.Context
+import android.util.Base64
+import java.security.KeyStore
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -73,15 +75,50 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
         p.destroy()
     }
 
+    private fun systemCaPem(): String {
+        val store=KeyStore.getInstance("AndroidCAStore")
+        store.load(null)
+        val result=StringBuilder()
+        var count=0
+        val aliases=store.aliases()
+        while(aliases.hasMoreElements()){
+            val alias=aliases.nextElement()
+            // Use Android's system trust anchors only; no user-added/interception CAs.
+            if(!alias.startsWith("system:"))continue
+            val der=store.getCertificate(alias)?.encoded?:continue
+            result.append("-----BEGIN CERTIFICATE-----\n")
+                .append(Base64.encodeToString(der,Base64.DEFAULT).trim()).append('\n')
+                .append("-----END CERTIFICATE-----\n")
+            count++
+        }
+        require(count>=10){"Android 系统 CA 读取异常，未关闭 HTTPS 安全验证"}
+        return result.toString()
+    }
+    fun refreshApt(emit:(String)->Unit):Int {
+        val pem=systemCaPem()
+        var rc=100
+        for(mirror in listOf(AptSources.primary,AptSources.alternate)){
+            AptSources.configure(fs.root.toPath(),mirror,pem)
+            emit("APT 官方 HTTPS 源: ${mirror.main} / ${mirror.security}")
+            rc=run(true,listOf("/bin/sh","-c",
+                "date -u; rm -f /var/lib/apt/lists/*_InRelease /var/lib/apt/lists/*_Release /var/lib/apt/lists/*_Release.gpg; apt-get -o APT::Update::Error-Mode=any update"),emit,false)
+            if(rc==0)return 0
+            emit("APT 索引刷新失败 (exit $rc)，如有替代官方镜像将重试。")
+        }
+        emit("未关闭签名或有效期验证。若仍报告 Release 过期，请检查 Android 自动日期时间与网络缓存。")
+        return rc
+    }
+
     /** First create an actual user inside Debian, then apt installs real packages.
      * Failure leaves the verified shell available; no success is fabricated. */
     fun provision(emit:(String)->Unit): Int {
+        val update=refreshApt(emit)
+        if(update!=0)return update
         val script = """
             set -eu
             # Account is initialized atomically by GuestAccounts before proc startup.
             test "$(id -u user)" = 1000
             export DEBIAN_FRONTEND=noninteractive
-            apt-get update
             apt-get install -y --no-install-recommends ca-certificates zsh python3 git openssh-client curl
             test -x /usr/bin/zsh
             install -d -m 700 /home/user/.zim

@@ -2,8 +2,8 @@
 
 **非官方 Denial Mobile Android 移植项目。** 目标是无需 Root、无需刷机、
 无需独立 Termux APK，在普通 Android 应用内使用真实 ARM64 Debian 和
-Denial 的官方 Mobile Shell，而不是仿制桌面。这是第 2 阶段基础图形 Alpha，包含 Linux MVP 与真实 Wayland SHM 图形后端。
-Denial Mobile 和 GPU 加速尚未实现。
+Denial 的官方 Mobile Shell，而不是仿制桌面。这是阶段 3 工程预览，APK 当前包含阶段 1 的真实 Linux MVP 和阶段 2 的真实 Wayland SHM 图形后端。
+阶段 3 的真实上游 Denial frontend 重构源码已纳入仓库但**未接入 APK**；Denial Mobile 和 GPU 加速尚未实现。
 
 [架构](ARCHITECTURE.md) · [路线图](ROADMAP.md) · [Denial 源码研究](docs/DENIAL-PORT.md) · [构建运行](BUILD.md) · [已知问题](KNOWN-ISSUES.md) · [第三方许可证](THIRD_PARTY.md)
 
@@ -36,6 +36,17 @@ Denial Mobile 和 GPU 加速尚未实现。
 消费真实 Linux Wayland 客户端的 wl_shm buffer；按钮从 Debian APT 安装
 并启动真正的 weston-simple-shm 客户端。该测试程序不是 Denial Mobile。
 参见 [graphics/README.md](graphics/README.md)，真实设备兼容性待确认。
+
+## 阶段 3 工程进度
+
+[真实 Denial 上游补丁](denial-port/README.md) 针对精确提交
+66938f648fd7c24134a5d5785a2374ff64d99d9f，拆分 DRM/seat 与 HostPresented
+frontend 平台路径，并接入真实上游 HostOutputPlan、topology、Surface generation 与 Flutter Launcher EGL/target pool 边界。两个补丁的完整原生 deniald locked Cargo 类型检查均通过，8 项实际聚焦 Rust 单测通过。
+[Flutter/Rust 工具链核验](denial-port/toolchain/README.md) 提供官方签名包
+验证及 Rust/NDK 脚本；上游 GNU/Linux ARM64 引擎/AOT 已验证发布签名，
+但 ARM64 引擎包内 ICU 清单与实际数据 hash 不一致。已从官方同版本签名的 x64 引擎包找到 byte-exact ICU 数据，并提供显式、独立候选组合核验脚本；原包仍严格拒绝自动激活。
+HostPresented 尚未接入实际事件循环、输出及 Flutter Shell，因此此版本
+不是已运行的 Denial Mobile。
 
 ## 当前项目状态
 

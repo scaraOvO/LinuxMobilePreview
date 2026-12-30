@@ -212,7 +212,9 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         val packages=if(chosen=="gtk4-demo")"gtk-4-examples wayland-utils" else "weston wayland-utils"
         work{
             append("APT 正在安装 Debian 官方包 $packages…")
-            val rc=runtime.run(true,listOf("/bin/sh","-c","apt-get update && apt-get install -y --no-install-recommends $packages && test -x /usr/bin/$chosen"),::append,false)
+            val update=runtime.refreshApt(::append)
+            if(update!=0){append("APT 更新退出码 $update");return@work}
+            val rc=runtime.run(true,listOf("/bin/sh","-c","apt-get install -y --no-install-recommends $packages && test -x /usr/bin/$chosen"),::append,false)
             append("安装退出码 $rc")
         }
     }

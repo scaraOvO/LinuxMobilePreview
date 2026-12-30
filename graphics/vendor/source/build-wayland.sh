@@ -36,6 +36,15 @@ server-header xdg-shell-server-protocol.h
 private-code xdg-shell-protocol.c
 PROTOCOLS
 cp "$B/src/wayland-protocols-1.40/stable/xdg-shell/xdg-shell.xml" "$B/protocols/"
+
+TEXT_XML="$B/src/wayland-protocols-1.40/unstable/text-input/text-input-unstable-v3.xml"
+if [[ -f "$TEXT_XML" ]]; then
+  "$B/host/prefix/bin/wayland-scanner" client-header "$TEXT_XML" "$B/protocols/text-input-unstable-v3-client-protocol.h"
+  "$B/host/prefix/bin/wayland-scanner" server-header "$TEXT_XML" "$B/protocols/text-input-unstable-v3-server-protocol.h"
+  "$B/host/prefix/bin/wayland-scanner" private-code "$TEXT_XML" "$B/protocols/text-input-unstable-v3-protocol.c"
+  cp "$TEXT_XML" "$B/protocols/text-input-unstable-v3.xml"
+fi
+
 while read -r kind file; do
   "$B/host/prefix/bin/wayland-scanner" "$kind" "$B/src/wayland-protocols-1.40/unstable/text-input/text-input-unstable-v3.xml" "$B/protocols/$file"
 done <<'TEXT_INPUT_PROTOCOL'

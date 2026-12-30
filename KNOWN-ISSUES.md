@@ -15,3 +15,10 @@
 - 没有 systemd PID1、root scope、硬件设备直接控制、可信来宾多用户隔离。
 - 进程长期后台保活、外接显示、电子显示帧率和性能未测。
 - 尚无通用备份恢复或 Linux–Android 文件共享；Android SAF 仅用于导入官方 rootfs。
+
+- Android 14 设备已实际执行 Debian apt-get，但原 HTTP 索引报告过期。
+  0.3.0-dev1 改官方 HTTPS、系统 CA、清理旧 InRelease 与备用官方镜像，
+  未关闭签名、TLS 或过期验证。真机修复结果仍需用户反馈。
+- 阶段 3 的上游 Denial 补丁仅编译检查；HostPresented 运行路径和
+  Flutter Shell 未接入。官方 ARM64 引擎 ICU manifest checksum discrepancy
+  已从同版本官方签名包找到确切匹配 ICU 数据；候选组合仍未经运行验证、不自动启用。

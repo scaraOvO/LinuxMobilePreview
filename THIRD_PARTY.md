@@ -31,3 +31,11 @@ DenialDroid 是非官方项目，不声称与上游官方有关联。
 
 - XKB 键盘映射来自自由的 xkeyboard-config 及 libxkbcommon 派生规则；
   生成器、许可与实际 keymap 位于 graphics/server，详见 KEYMAP-LICENSE.txt。
+
+### 阶段 3 开发预览
+
+- Denial upstream commit 66938f648fd7c24134a5d5785a2374ff64d99d9f，
+  原 GPL-3.0-or-later；denial-port/0001 的真正上游源码补丁保留该许可。
+- 官方 Denial ARM64 包及 Flutter fork/Skia/depot_tools 的固定版本核验信息
+  位于 denial-port/toolchain；APK/仓库不重新分发官方 engine 和 Dart AOT。
+  官方发行签名已验证，但 ARM64 ICU 清单不一致，严格工具拒绝原组合自动激活。另已验证官方签名同版本 x64 包中严格匹配的架构无关 ICU 数据，可显式生成独立候选副本。不重新分发官方包或 ICU 数据。

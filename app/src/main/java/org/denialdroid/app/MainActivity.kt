@@ -83,7 +83,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         val title=row(label("DenialDroid",24f,Color.rgb(129,214,190)),button("关于 / 日志"){ showInfo() })
         layout.addView(title)
         status=label("初始化…",15f);layout.addView(status)
-        detail=label("阶段 2 实验 · Debian ARM64 · 非 Denial 桌面",12f,Color.rgb(180,187,202));layout.addView(detail)
+        detail=label("阶段 3 开发版 · 实际可用部分：Debian + Wayland 实验",12f,Color.rgb(180,187,202));layout.addView(detail)
         progress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { max=100;visibility=View.GONE }
         layout.addView(progress,LinearLayout.LayoutParams(-1,dp(6)))
         startUser=button("用户终端"){launch(false)}
@@ -158,7 +158,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
             fs.ready -> "Debian 已解包 · 基础工具待安装或修复"
             else -> "等待安装 Debian 13 ARM64"
         }
-        detail.text="阶段 2 实验 · GPU/Denial Mobile 尚未移植 · 可用存储 ${fs.base.usableSpace/1024/1024} MiB"
+        detail.text="Denial 后端源码移植中 · GPU/Mobile Shell 尚未接入 · 可用存储 ${fs.base.usableSpace/1024/1024} MiB"
         controls()
     }
     private fun controls(){
@@ -256,8 +256,8 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
     }
     private fun showInfo(){
         AlertDialog.Builder(this)
-            .setTitle("DenialDroid 0.2.1 Alpha")
-            .setMessage("本版本为真实 Linux MVP。使用 Android 内核、ARM64 PRoot 与 Debian 13 glibc。并非 Denial Mobile 桌面；GPU、Wayland、音频仍在移植。\n\nPRoot 并非额外安全沙箱；仅安装可信 Linux 包。\n\n日志可从管理页复制。如网络下载失败，可导入固定 SHA-256 RootFS。")
+            .setTitle("DenialDroid 0.3.0 Dev1")
+            .setMessage("当前 APK 提供真实 Debian ARM64 与 Wayland 图形实验。上游 Denial frontend 正在源码移植，官方 Mobile Shell 和 GPU 加速尚未接入。\n\nPRoot 并非额外安全沙箱；仅安装可信 Linux 包。\n\n日志可从管理页复制。如网络下载失败，可导入固定 SHA-256 RootFS。")
             .setPositiveButton("复制日志"){_,_->copy(textLog.toString())}.setNegativeButton("关闭",null).show()
     }
     private fun copy(text:String) {

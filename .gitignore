@@ -15,3 +15,6 @@ local.properties
 !/runtime/source/**
 !/runtime/source/*.tar.gz
 !/graphics/vendor/source/*.tar.gz
+
+__pycache__/
+*.pyc

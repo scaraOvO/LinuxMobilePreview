@@ -1,0 +1,523 @@
+diff --git a/compositor/core/src/host_output.rs b/compositor/core/src/host_output.rs
+new file mode 100644
+index 0000000..7286c10
+--- /dev/null
++++ b/compositor/core/src/host_output.rs
+@@ -0,0 +1,264 @@
++//! Host-owned, single-surface output geometry. This is not a DRM connector.
++//! The host supplies actual pixel geometry and its nominal refresh; Denial
++//! computes the same topology and render plan used by the real Flutter shell.
++
++use std::{error::Error, fmt};
++
++use crate::topology::{
++    AtlasPlan, LogicalPoint, OutputId, OutputSpec, OutputTransform, PixelSize, RenderOutputPlan,
++    TopologyChange, TopologyError, TopologyManager, TopologySnapshot,
++};
++
++/// Local ID in this single-output backend. It is never a kernel device ID.
++pub const HOST_OUTPUT_ID: OutputId = OutputId(1);
++pub const HOST_OUTPUT_NAME: &str = "host-surface";
++const MAX_HOST_SIDE: u32 = 8192;
++const MIN_SCALE_120: u32 = 30;
++const MAX_SCALE_120: u32 = 960;
++const MAX_REFRESH_MILLIHZ: u32 = 500_000;
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct HostSurfaceGeometry {
++    /// A new native window/Surface lifetime must use a greater generation.
++    /// Size/density/refresh changes within one lifetime retain this value.
++    pub surface_generation: u64,
++    /// The current drawable pixels, already in the host's display orientation.
++    pub size: PixelSize,
++    pub scale_120: u32,
++    /// Host-supplied nominal refresh, not a scanout measurement.
++    pub refresh_millihz: u32,
++}
++
++impl HostSurfaceGeometry {
++    fn output_spec(self) -> Result<OutputSpec, HostOutputError> {
++        if self.surface_generation == 0 {
++            return Err(HostOutputError::InvalidGeneration);
++        }
++        if self.size.width == 0
++            || self.size.height == 0
++            || self.size.width > MAX_HOST_SIDE
++            || self.size.height > MAX_HOST_SIDE
++            || !(MIN_SCALE_120..=MAX_SCALE_120).contains(&self.scale_120)
++            || self.refresh_millihz == 0
++            || self.refresh_millihz > MAX_REFRESH_MILLIHZ
++        {
++            return Err(HostOutputError::InvalidGeometry);
++        }
++        Ok(OutputSpec {
++            id: HOST_OUTPUT_ID,
++            name: HOST_OUTPUT_NAME.to_owned(),
++            position: LogicalPoint::new(0, 0),
++            mode: self.size,
++            scale_120: self.scale_120,
++            refresh_millihz: self.refresh_millihz,
++            // Android/native window size reflects its current orientation;
++            // do not rotate an already rotated host surface a second time.
++            transform: OutputTransform::Normal,
++        })
++    }
++}
++
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub enum HostOutputError {
++    InvalidGeneration,
++    InvalidGeometry,
++    StaleSurface,
++    Topology(TopologyError),
++}
++
++impl fmt::Display for HostOutputError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::InvalidGeneration => f.write_str("native surface generation must be nonzero"),
++            Self::InvalidGeometry => f.write_str("invalid host surface geometry or refresh"),
++            Self::StaleSurface => f.write_str("stale or detached host surface generation"),
++            Self::Topology(error) => error.fmt(f),
++        }
++    }
++}
++impl Error for HostOutputError {}
++impl From<TopologyError> for HostOutputError {
++    fn from(value: TopologyError) -> Self {
++        Self::Topology(value)
++    }
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct HostOutputChange {
++    /// Denial topology/atlas must be reconciled on geometry change.
++    pub topology_changed: bool,
++    /// Backing host window/Surface changed, even when size is unchanged.
++    /// Old present completions and old buffer leases must be discarded.
++    pub surface_replaced: bool,
++}
++
++#[derive(Clone, Debug)]
++pub struct HostOutput {
++    topology: TopologyManager,
++    geometry: HostSurfaceGeometry,
++    attached: bool,
++}
++
++impl HostOutput {
++    pub fn new(geometry: HostSurfaceGeometry) -> Result<Self, HostOutputError> {
++        Ok(Self {
++            topology: TopologyManager::new([geometry.output_spec()?])?,
++            geometry,
++            attached: true,
++        })
++    }
++
++    pub fn reconfigure(
++        &mut self,
++        next: HostSurfaceGeometry,
++    ) -> Result<HostOutputChange, HostOutputError> {
++        if next.surface_generation < self.geometry.surface_generation
++            || (!self.attached && next.surface_generation == self.geometry.surface_generation)
++        {
++            return Err(HostOutputError::StaleSurface);
++        }
++        let spec = next.output_spec()?;
++        let commit = self.topology.apply([TopologyChange::Upsert(spec)])?;
++        let surface_replaced = next.surface_generation != self.geometry.surface_generation;
++        self.geometry = next;
++        self.attached = true;
++        Ok(HostOutputChange {
++            topology_changed: !commit.is_noop(),
++            surface_replaced,
++        })
++    }
++
++    /// A host window may disappear during Activity pause/recreation. Keep the
++    /// last logical topology for existing windows but invalidate presentation.
++    /// The host event loop must stop rendering/presenting while detached.
++    pub fn detach(&mut self, surface_generation: u64) -> Result<(), HostOutputError> {
++        if surface_generation != self.geometry.surface_generation {
++            return Err(HostOutputError::StaleSurface);
++        }
++        self.attached = false;
++        Ok(())
++    }
++
++    /// Before accepting completion of a present, the adapter checks both its
++    /// native window generation and the actual Denial render-plan generation.
++    pub fn accepts_present(&self, surface_generation: u64, topology_epoch: u64) -> bool {
++        self.attached
++            && surface_generation == self.geometry.surface_generation
++            && topology_epoch == self.topology.epoch()
++    }
++
++    pub const fn geometry(&self) -> HostSurfaceGeometry {
++        self.geometry
++    }
++
++    pub fn snapshot(&self) -> TopologySnapshot {
++        self.topology.snapshot()
++    }
++
++    /// Calculate the actual Denial Flutter output plans, no synthetic GPU.
++    pub fn render_plan(&self) -> Option<(AtlasPlan, RenderOutputPlan)> {
++        if !self.attached {
++            return None;
++        }
++        let snapshot = self.snapshot();
++        let atlas = AtlasPlan::for_snapshot(&snapshot)?;
++        let plans = atlas.render_outputs(&snapshot)?;
++        let [plan] = plans.try_into().ok()?;
++        Some((atlas, plan))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::topology::SCALE_BASE;
++
++    fn surface(generation: u64, width: u32, height: u32) -> HostSurfaceGeometry {
++        HostSurfaceGeometry {
++            surface_generation: generation,
++            size: PixelSize::new(width, height),
++            scale_120: SCALE_BASE * 2,
++            refresh_millihz: 120_000,
++        }
++    }
++
++    #[test]
++    fn host_pixels_drive_the_real_flutter_render_plan() {
++        let host = HostOutput::new(surface(1, 1080, 2400)).unwrap();
++        let snapshot = host.snapshot();
++        assert_eq!(snapshot.ticker, Some(HOST_OUTPUT_ID));
++        assert_eq!(snapshot.outputs[0].refresh_millihz, 120_000);
++        let (atlas, plan) = host.render_plan().unwrap();
++        assert_eq!(atlas.pixel_size, PixelSize::new(1080, 2400));
++        assert_eq!(atlas.logical_size, (540.0, 1200.0));
++        assert_eq!(plan.target_size, PixelSize::new(1080, 2400));
++        assert_eq!(plan.render_view_id.get(), -2);
++        assert_eq!(plan.configuration_generation, snapshot.epoch);
++        assert!(host.accepts_present(1, snapshot.epoch));
++    }
++
++    #[test]
++    fn resize_keeps_native_generation_but_invalidates_old_render_plan() {
++        let mut host = HostOutput::new(surface(7, 1080, 2400)).unwrap();
++        let epoch = host.snapshot().epoch;
++        let change = host.reconfigure(surface(7, 2400, 1080)).unwrap();
++        assert!(change.topology_changed);
++        assert!(!change.surface_replaced);
++        assert!(!host.accepts_present(7, epoch));
++        let (atlas, plan) = host.render_plan().unwrap();
++        assert_eq!(atlas.pixel_size, PixelSize::new(2400, 1080));
++        assert_eq!(plan.target_size, PixelSize::new(2400, 1080));
++        assert!(host.accepts_present(7, plan.configuration_generation));
++        assert_eq!(
++            host.snapshot().outputs[0].transform,
++            OutputTransform::Normal
++        );
++    }
++
++    #[test]
++    fn recreating_same_size_surface_invalidates_only_surface_generation() {
++        let mut host = HostOutput::new(surface(7, 1080, 2400)).unwrap();
++        let epoch = host.snapshot().epoch;
++        host.detach(7).unwrap();
++        assert!(host.render_plan().is_none());
++        assert!(!host.accepts_present(7, epoch));
++        assert_eq!(
++            host.reconfigure(surface(7, 1080, 2400)),
++            Err(HostOutputError::StaleSurface)
++        );
++        let change = host.reconfigure(surface(8, 1080, 2400)).unwrap();
++        assert!(!change.topology_changed);
++        assert!(change.surface_replaced);
++        assert_eq!(host.snapshot().epoch, epoch);
++        assert!(!host.accepts_present(7, epoch));
++        assert!(host.accepts_present(8, epoch));
++        assert_eq!(host.detach(7), Err(HostOutputError::StaleSurface));
++        assert!(host.accepts_present(8, epoch));
++    }
++
++    #[test]
++    fn rejected_configurations_leave_topology_and_surface_unchanged() {
++        let mut host = HostOutput::new(surface(2, 1080, 2400)).unwrap();
++        let prior = host.snapshot();
++        assert_eq!(
++            host.reconfigure(surface(1, 200, 300)),
++            Err(HostOutputError::StaleSurface)
++        );
++        assert_eq!(
++            host.reconfigure(surface(3, 0, 500)),
++            Err(HostOutputError::InvalidGeometry)
++        );
++        assert_eq!(
++            host.reconfigure(surface(3, u32::MAX, 100)),
++            Err(HostOutputError::InvalidGeometry)
++        );
++        let mut bad = surface(3, 200, 300);
++        bad.refresh_millihz = 0;
++        assert_eq!(host.reconfigure(bad), Err(HostOutputError::InvalidGeometry));
++        bad = surface(3, 200, 300);
++        bad.scale_120 = 0;
++        assert_eq!(host.reconfigure(bad), Err(HostOutputError::InvalidGeometry));
++        assert_eq!(host.snapshot(), prior);
++        assert!(host.accepts_present(2, prior.epoch));
++    }
++}
+diff --git a/compositor/core/src/lib.rs b/compositor/core/src/lib.rs
+index 3390d28..9d2d2f2 100644
+--- a/compositor/core/src/lib.rs
++++ b/compositor/core/src/lib.rs
+@@ -6,6 +6,7 @@ pub mod composer;
+ #[cfg(any(feature = "kms", feature = "control"))]
+ pub mod cpu_affinity;
+ pub mod environment;
++pub mod host_output;
+ #[cfg(feature = "log-filter")]
+ pub mod log_filter;
+ pub mod portal_protocol;
+diff --git a/compositor/src/bin/deniald/flutter_launcher.rs b/compositor/src/bin/deniald/flutter_launcher.rs
+index 1fa2285..2ee5917 100644
+--- a/compositor/src/bin/deniald/flutter_launcher.rs
++++ b/compositor/src/bin/deniald/flutter_launcher.rs
+@@ -4,6 +4,7 @@
+ 
+ use super::*;
+ use kms_state::ScanoutBuffer;
++use smithay::backend::egl::EGLContext;
+ 
+ fn flutter_render_target_pools(
+     swapchains: &OutputSwapchains,
+@@ -37,6 +38,42 @@ fn flutter_render_target_pools(
+         .collect()
+ }
+ 
++/// Real output storage and nominal clock supplied by the presentation
++/// backend. The Flutter launcher does not own a DRM connector or framebuffer
++/// handle: it receives the renderer's actual borrowed allocations and timing.
++/// A host backend still has to allocate genuine renderable targets before
++/// constructing this value (empty or fabricated pools are not a replacement).
++pub(super) struct FlutterPresentationTargets<'a> {
++    pub(super) pools: Vec<flutter_runtime::OutputRenderTargetPool<'a>>,
++    pub(super) refresh_millihz: u32,
++}
++
++fn kms_presentation_targets<'a>(
++    output_swapchains: &'a OutputSwapchains,
++    scanouts: &[Scanout],
++) -> Result<FlutterPresentationTargets<'a>, Box<dyn Error>> {
++    // This requirement remains mandatory for every native KMS launch/retry.
++    if let Some(scanout) = scanouts
++        .iter()
++        .find(|scanout| scanout.plane_properties.in_fence_fd.is_none())
++    {
++        return Err(format!(
++            "{} primary KMS plane does not advertise IN_FENCE_FD; Denial requires explicit scanout fencing",
++            scanout.output.name
++        )
++        .into());
++    }
++    let refresh_millihz = scanouts
++        .iter()
++        .map(|scanout| denial_kms::mode_refresh::output_mode(scanout.output.mode).refresh)
++        .max()
++        .ok_or("Flutter runtime has no output refresh")?;
++    Ok(FlutterPresentationTargets {
++        pools: flutter_render_target_pools(output_swapchains),
++        refresh_millihz: u32::try_from(refresh_millihz)?,
++    })
++}
++
+ pub(super) struct FlutterLauncher {
+     factory: Option<flutter_runtime::FlutterRuntimeFactory>,
+     offscreen_blit: bool,
+@@ -171,6 +208,27 @@ impl FlutterLauncher {
+         snapshot: &TopologySnapshot,
+         atlas: &AtlasPlan,
+         prepared: Option<flutter_runtime::PreparedFlutterRenderer>,
++    ) -> Result<flutter_runtime::FlutterRuntime, Box<dyn Error>> {
++        self.start_with_presentation_targets(
++            renderer.egl_context(),
++            snapshot,
++            atlas,
++            prepared,
++            || kms_presentation_targets(output_swapchains, scanouts),
++        )
++    }
++
++    /// Backend-neutral engine startup. The closure supplies a fresh borrow
++    /// of actual target storage on every start attempt; fallback never reuses
++    /// a consumed preparation. A future host-presented adapter can supply its
++    /// own renderer context and real pools without constructing a `Scanout`.
++    pub(super) fn start_with_presentation_targets<'a>(
++        &mut self,
++        shared_context: &EGLContext,
++        snapshot: &TopologySnapshot,
++        atlas: &AtlasPlan,
++        prepared: Option<flutter_runtime::PreparedFlutterRenderer>,
++        mut targets: impl FnMut() -> Result<FlutterPresentationTargets<'a>, Box<dyn Error>>,
+     ) -> Result<flutter_runtime::FlutterRuntime, Box<dyn Error>> {
+         self.generation = self.generation.wrapping_add(1).max(1);
+         if let Err(error) = self.activate_requested_factory() {
+@@ -188,14 +246,15 @@ impl FlutterLauncher {
+             self.replace_factory(ui_development::UiRuntimeMode::OfficialOptimized)?;
+         }
+         let using_prepared = prepared.is_some();
+-        let runtime = self.start_with_current_factory(
+-            renderer,
+-            output_swapchains,
+-            scanouts,
+-            snapshot,
+-            atlas,
+-            prepared,
+-        );
++        let runtime = targets().and_then(|presentation| {
++            self.start_with_current_factory(
++                shared_context,
++                presentation,
++                snapshot,
++                atlas,
++                prepared,
++            )
++        });
+         let mut runtime = match runtime {
+             Ok(runtime) => runtime,
+             Err(error) if self.active_mode != ui_development::UiRuntimeMode::OfficialOptimized => {
+@@ -215,9 +274,8 @@ impl FlutterLauncher {
+                     return Err(error);
+                 }
+                 self.start_with_current_factory(
+-                    renderer,
+-                    output_swapchains,
+-                    scanouts,
++                    shared_context,
++                    targets()?,
+                     snapshot,
+                     atlas,
+                     None,
+@@ -233,28 +291,15 @@ impl FlutterLauncher {
+ 
+     fn start_with_current_factory(
+         &self,
+-        renderer: &GlesRenderer,
+-        output_swapchains: &OutputSwapchains,
+-        scanouts: &[Scanout],
++        shared_context: &EGLContext,
++        presentation: FlutterPresentationTargets<'_>,
+         snapshot: &TopologySnapshot,
+         atlas: &AtlasPlan,
+         prepared: Option<flutter_runtime::PreparedFlutterRenderer>,
+     ) -> Result<flutter_runtime::FlutterRuntime, Box<dyn Error>> {
+-        if let Some(scanout) = scanouts
+-            .iter()
+-            .find(|scanout| scanout.plane_properties.in_fence_fd.is_none())
+-        {
+-            return Err(format!(
+-                "{} primary KMS plane does not advertise IN_FENCE_FD; Denial requires explicit scanout fencing",
+-                scanout.output.name
+-            )
+-            .into());
++        if presentation.refresh_millihz == 0 || presentation.pools.is_empty() {
++            return Err("Flutter runtime requires real output target pools and a nonzero refresh".into());
+         }
+-        let refresh_millihz = scanouts
+-            .iter()
+-            .map(|scanout| denial_kms::mode_refresh::output_mode(scanout.output.mode).refresh)
+-            .max()
+-            .ok_or("Flutter runtime has no output refresh")?;
+         let launch = flutter_runtime::FlutterLaunch {
+             factory: self
+                 .factory
+@@ -272,11 +317,11 @@ impl FlutterLauncher {
+         };
+         flutter_runtime::FlutterRuntime::start(
+             launch,
+-            renderer.egl_context(),
+-            flutter_render_target_pools(output_swapchains),
++            shared_context,
++            presentation.pools,
+             snapshot,
+             atlas,
+-            u32::try_from(refresh_millihz)?,
++            presentation.refresh_millihz,
+             prepared,
+         )
+     }
+diff --git a/compositor/src/bin/deniald/wayland_frontend/startup.rs b/compositor/src/bin/deniald/wayland_frontend/startup.rs
+index 7a61ca6..5e2ff43 100644
+--- a/compositor/src/bin/deniald/wayland_frontend/startup.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/startup.rs
+@@ -2,6 +2,7 @@
+ 
+ use super::*;
+ use super::platform_policy::select_syncobj_device;
++use denial_core::host_output::{HostOutput, HostOutputChange, HostSurfaceGeometry};
+ 
+ /// Largest outgoing buffer per client: several seconds of 1000 Hz input.
+ const CLIENT_MAX_BUFFER_BYTES: usize = 1024 * 1024;
+@@ -27,7 +28,6 @@ pub(crate) enum FrontendPlatform {
+     },
+     // The host output/event loop is a subsequent adapter. No CLI path silently
+     // selects this mode, and it must not be mistaken for a runnable backend.
+-    #[allow(dead_code)]
+     HostPresented,
+ }
+ 
+@@ -45,6 +45,53 @@ impl FrontendPlatform {
+ }
+ 
+ impl WaylandFrontend {
++    /// Actual frontend construction for a host-owned output, with the same
++    /// protocol globals/window state/settings as `deniald`. A future host
++    /// event loop must own both values and make the renderer/sink before
++    /// serving a real session. No CLI entry calls this method yet.
++    #[allow(dead_code)]
++    pub(crate) fn new_host_presented(
++        event_loop: &mut EventLoop<'static, RuntimeState>,
++        geometry: HostSurfaceGeometry,
++        config: FrontendConfig,
++    ) -> Result<(Self, HostOutput), Box<dyn Error>> {
++        if config.xwayland_enabled {
++            return Err("initial host-presented SHM backend does not support Xwayland".into());
++        }
++        let host = HostOutput::new(geometry)?;
++        let frontend = Self::new(
++            event_loop,
++            &host.snapshot(),
++            FrontendPlatform::HostPresented,
++            config,
++        )?;
++        Ok((frontend, host))
++    }
++
++    /// Reconcile the existing Wayland frontend with a host geometry update.
++    /// Stage a candidate topology first; it is accepted only after the real
++    /// frontend applies it. A frontend reconciliation error is fatal to the
++    /// proposed runtime (update_topology may already have changed globals).
++    /// The caller must retire targets on either topology or surface changes;
++    /// same-size host window replacement must not accept old completions.
++    #[allow(dead_code)]
++    pub(crate) fn apply_host_geometry(
++        &mut self,
++        host: &mut HostOutput,
++        geometry: HostSurfaceGeometry,
++    ) -> Result<HostOutputChange, Box<dyn Error>> {
++        if self.native_seat.is_some() || self.output_metadata_device.is_some() || self.dmabuf_enabled {
++            return Err("host geometry cannot reconfigure a native DRM frontend".into());
++        }
++        let mut candidate = host.clone();
++        let change = candidate.reconfigure(geometry)?;
++        if change.topology_changed {
++            self.update_topology(&candidate.snapshot())?;
++        }
++        *host = candidate;
++        Ok(change)
++    }
++
+     pub fn new(
+         event_loop: &mut EventLoop<'static, RuntimeState>,
+         snapshot: &TopologySnapshot,

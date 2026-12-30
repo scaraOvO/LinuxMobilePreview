@@ -91,3 +91,19 @@ user 伪 UID、PTY 输入和重启保存数据。主机编译、解析实际 Deb
 通过标准 wl_shm/xdg-shell/seat 协议；Android NDK 通过 ANativeWindow 呈现
 实际缓冲区。该小型 server 是图形兼容性验证用，尚未连接上游 Denial 的
 Rust 窗口管理或 Flutter engine。没有硬件加速实测。
+
+## 阶段 3 开发预览
+
+真实 Denial 上游 patch 和 toolchain 核验见 denial-port。FrontendPlatform 的
+Drm/HostPresented 分离从真实 upstream Wayland frontend 源码改起；完整
+locked flutter deniald Cargo check 验证编译类型正确，但不代表链接成功或
+运行。第二补丁建立真实上游拓扑输出计划、surface generation/epoch 生命周期、HostPresented constructor 与 FlutterLauncher 的 EGL/target pool 边界。8 项聚焦实际 Rust 测试通过。官方 ARM64 engine/AOT 是 GNU/Linux glibc ABI；签名验证成功但包内
+ICU 清单哈希不一致，当前严格校验拒绝激活，不篡改校验或使用不匹配的引擎。
+
+## Android 14 APT 兼容修正
+
+用户真机已执行 Debian apt-get 并取得源索引；HTTP 的 InRelease 缓存过期。
+下次更新将仅重写原始官方源 URI 到 HTTPS，使用 Android 系统 CA 作为初次
+安装 Debian ca-certificates 的信任来源，保留 archive Signed-By、TLS 与
+Valid-Until/日期检查。清理旧签名索引，禁止缓存更新，必要时尝试备用官方
+ftp.debian.org / security.debian.org，不自动覆盖自定义源。
