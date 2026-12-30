@@ -10,7 +10,6 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
     private val libs = File(context.applicationInfo.nativeLibraryDir)
     val proot = File(libs, "libproot.so")
     private val temp = File(fs.base,"tmp").apply { mkdirs() }
-    private val l2s = File(fs.base,"link2symlink").apply { mkdirs() }
     private val provision = File(fs.base,"provision").apply { mkdirs() }
     private val shm = File(fs.base,"shm").apply { mkdirs() }
     @Volatile private var current: Process? = null
@@ -22,12 +21,13 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
         check(fs.ready) { "请先安装 Debian" }
         context.assets.open("zimfw.zsh").use { input -> File(provision,"zimfw.zsh").outputStream().use { input.copyTo(it) } }
         fs.updateDns()
+        GuestAccounts.ensure(fs.root.toPath())
     }
 
     fun environment(): Array<String> = arrayOf(
         "PATH=/system/bin", "HOME=${fs.base.absolutePath}", "TMPDIR=${temp.absolutePath}",
         "PROOT_TMP_DIR=${temp.absolutePath}", "PROOT_LOADER=${File(libs,"libproot_loader.so").absolutePath}",
-        "PROOT_L2S_DIR=${l2s.absolutePath}", "PROOT_NO_SECCOMP=1",
+        "PROOT_NO_SECCOMP=1",
         "LD_LIBRARY_PATH=${libs.absolutePath}", "ANDROID_ROOT=/system", "ANDROID_DATA=/data"
     )
 
@@ -37,7 +37,7 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
         val shell=if(File(fs.root,"usr/bin/zsh").exists()) "/usr/bin/zsh" else "/bin/bash"
         val displayBind=if(graphicsDir!=null) listOf("--bind=${graphicsDir.absolutePath}:/run/user/1000") else emptyList()
         val displayEnv=if(graphicsDir!=null) listOf("XDG_RUNTIME_DIR=/run/user/1000","WAYLAND_DISPLAY=wayland-0","GDK_BACKEND=wayland","QT_QPA_PLATFORM=wayland") else emptyList()
-        return (listOf(proot.absolutePath, "--kill-on-exit", "--link2symlink", "--sysvipc",
+        return (listOf(proot.absolutePath, "--kill-on-exit", "--link2symlink", "--sysvipc", "-L",
             "--change-id=$id", "--rootfs=${fs.root.absolutePath}",
             "--cwd=${if(useHome) home else "/"}",
             "--bind=/dev", "--bind=/proc", "--bind=/sys",
@@ -78,14 +78,12 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
     fun provision(emit:(String)->Unit): Int {
         val script = """
             set -eu
-            if ! id user >/dev/null 2>&1; then
-              useradd -u 1000 -m -s /bin/bash -U user
-            fi
+            # Account is initialized atomically by GuestAccounts before proc startup.
             test "$(id -u user)" = 1000
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
             apt-get install -y --no-install-recommends ca-certificates zsh python3 git openssh-client curl
-            usermod -s /usr/bin/zsh user
+            test -x /usr/bin/zsh
             install -d -m 700 /home/user/.zim
             install -m 644 /run/denialdroid/zimfw.zsh /home/user/.zim/zimfw.zsh
             if [ ! -e /home/user/.zimrc ]; then
@@ -107,12 +105,13 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
             source "${'$'}{ZIM_HOME}/zimfw.zsh"
             ZSHRC
             fi
-            chown -R user:user /home/user/.zim /home/user/.zimrc /home/user/.zshrc
+            chown -R user:user /home/user/.zim /home/user/.zimrc /home/user/.zshrc || echo "PRoot 虚拟 chown 不可用，文件仍属应用 UID"
             touch /.denialdroid-provisioned
             echo "Debian 基础包安装完成"
         """.trimIndent()
         val rc=run(true,listOf("/bin/bash","-c",script),emit,false)
         if(rc!=0)return rc
+        GuestAccounts.setZsh(fs.root.toPath())
         emit("正在以 Debian user 安装 Zim 模块（需要网络）")
         val zim=run(false,listOf("/usr/bin/zsh","-c","source ~/.zim/zimfw.zsh && zimfw install"),emit)
         if(zim!=0)emit("Zim 模块安装失败；Zsh 仍可用，可后续重试。退出码 $zim")
@@ -120,7 +119,8 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
     }
 
     fun ensureUser(emit:(String)->Unit):Boolean {
-        val result=run(true,listOf("/bin/sh","-c","id user >/dev/null 2>&1 || useradd -u 1000 -m -s /bin/bash -U user; test \"\$(id -u user)\" = 1000"),emit,false)
+        GuestAccounts.ensure(fs.root.toPath())
+        val result=run(true,listOf("/bin/sh","-c","test \"\$(id -u user)\" = 1000"),emit,false)
         return result==0
     }
 

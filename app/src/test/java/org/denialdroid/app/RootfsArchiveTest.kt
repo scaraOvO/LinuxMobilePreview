@@ -59,6 +59,12 @@ class RootfsArchiveTest {
             assertArrayEquals(Files.readAllBytes(original),Files.readAllBytes(perl))
             assertFalse(Files.isSameFile(original,perl))
             assertTrue(String(Files.readAllBytes(root.resolve("etc/debian_version"))).startsWith("13"))
+            val passwd=root.resolve("etc/passwd");val perms=Files.getPosixFilePermissions(passwd)
+            GuestAccounts.ensure(root); GuestAccounts.ensure(root)
+            assertEquals(1,Files.readAllLines(passwd).count{it.startsWith("user:x:1000:1000:")})
+            assertEquals(1,Files.readAllLines(root.resolve("etc/group")).count{it=="user:x:1000:"})
+            assertTrue(Files.isDirectory(root.resolve("home/user")))
+            assertEquals(perms,Files.getPosixFilePermissions(passwd))
         } finally {RootfsArchive.deleteTree(root)}
     }
     @Test fun traversalRejected(){

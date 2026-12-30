@@ -61,3 +61,14 @@ XWayland、音频、Android 深度集成、性能优化与指标。
   6 个 APK arm64-v8a ELF（新增 libddwayland.so）LOAD align = 0x4000，
   实际 JNI text 方法已链接。APK v2/v3 签名与 zipalign 校验通过，签名与
   0.1.x 相同。真实 Android 画面和 Android IME 仍未经验证。
+
+## 0.2.1-alpha：Android 14 实机运行到 useradd
+
+用户反馈 0.1.2 已完成官方 RootFS 解包，真实 Debian useradd 在 PRoot 中执行，
+但 shadow 的 /etc/passwd.PID 硬链接/锁文件 stat 失败。这个日志是设备上实际
+执行 ARM64 Linux 程序的证据，**尚不代表 apt/Python 或完整终端通过**。
+0.2.1 先以私有目录内的原子 guest passwd/group/shadow/gshadow 更新初始化
+默认 user，不调用 useradd/usermod 的硬链接锁。只操作 guest、拒绝 symlink
+和 UID/GID 冲突；使用上游 proot-distro 的 -L，link2symlink 按默认路径策略。
+3 项账户测试 + 原 5 项 RootFS 测试通过，真实官方 RootFS 包含账户初始化测试。
+0.2.1 Release 构建、同证书 APK 签名及 16KB zipalign 验证通过。

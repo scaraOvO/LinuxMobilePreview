@@ -256,7 +256,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
     }
     private fun showInfo(){
         AlertDialog.Builder(this)
-            .setTitle("DenialDroid 0.2.0 Alpha")
+            .setTitle("DenialDroid 0.2.1 Alpha")
             .setMessage("本版本为真实 Linux MVP。使用 Android 内核、ARM64 PRoot 与 Debian 13 glibc。并非 Denial Mobile 桌面；GPU、Wayland、音频仍在移植。\n\nPRoot 并非额外安全沙箱；仅安装可信 Linux 包。\n\n日志可从管理页复制。如网络下载失败，可导入固定 SHA-256 RootFS。")
             .setPositiveButton("复制日志"){_,_->copy(textLog.toString())}.setNegativeButton("关闭",null).show()
     }
