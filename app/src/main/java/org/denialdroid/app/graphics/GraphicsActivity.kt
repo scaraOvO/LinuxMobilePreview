@@ -50,6 +50,10 @@ import java.util.concurrent.TimeUnit
 
 /** Real Android Wayland/SHM host for standalone clients and the official Denial Mobile Shell. */
 class GraphicsActivity:Activity(),SurfaceHolder.Callback {
+    companion object {
+        @Volatile var isOpen=false
+            private set
+    }
     private lateinit var fs:RootfsManager
     private lateinit var runtime:LinuxRuntime
     private lateinit var display:SurfaceView
@@ -118,7 +122,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         // No Android text editor exists in the desktop Activity. The official
         // Denial keyboard owns desktop input, without Android IME resizing.
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
-        try { createUi() }
+        try { createUi();isOpen=true }
         catch(e:Exception){ showStartupFailure(e) }
         catch(e:LinkageError){ showStartupFailure(e) }
     }
@@ -139,12 +143,11 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
     @Suppress("DEPRECATION")
     private fun applyBars(){
         if(!fullScreenInitialized)return
-        // API 28-targeted preview: use the longstanding immersive sticky
-        // flags only after user opts in. No pre-attach insets controller or
-        // forced edge-to-edge layout. Mandatory Android gestures remain.
+        // Immersive layout occupies the system-bar area and stays stable if
+        // Android transient bars appear. The OS retains mandatory gestures.
         try {
             val decor=window.decorView
-            val flags=View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            val flags=View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
             decor.systemUiVisibility=if(immersive)(decor.systemUiVisibility or flags) else (decor.systemUiVisibility and flags.inv())
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
         }catch(e:RuntimeException){
@@ -184,7 +187,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         }
     }
     override fun onResume(){super.onResume();resumed=true;applyBars();updateGestureExclusions()}
-    override fun onPause(){resumed=false;updateGestureExclusions();super.onPause()}
+    override fun onPause(){if(isFinishing)isOpen=false;resumed=false;updateGestureExclusions();super.onPause()}
     override fun onWindowFocusChanged(hasFocus:Boolean){
         super.onWindowFocusChanged(hasFocus)
         if(hasFocus)applyBars()
@@ -211,24 +214,25 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         val bar=LinearLayout(this).apply {
             orientation=LinearLayout.HORIZONTAL
             gravity=Gravity.CENTER_VERTICAL
-            setPadding(dp(8),dp(3),dp(8),dp(3));setBackgroundColor(M3Ui.surface)
+            setPadding(dp(9),dp(1),dp(9),dp(1));setBackgroundColor(M3Ui.surface)
         }
         status=TextView(this).apply {
-            setTextColor(M3Ui.onSurface);textSize=13f
-            maxLines=2;ellipsize=TextUtils.TruncateAt.END
+            setTextColor(M3Ui.onSurface);textSize=11.5f
+            maxLines=1;ellipsize=TextUtils.TruncateAt.END
             setPadding(dp(4),0,dp(4),0)
         }
         bar.addView(status,LinearLayout.LayoutParams(0,-1,1f))
         fun compactButton(label:String,onClick:()->Unit)=Button(this,null,android.R.attr.borderlessButtonStyle).apply {
             text=label;M3Ui.button(this,compact=true)
-            minimumWidth=0;minWidth=0
+            minimumWidth=0;minWidth=0;minHeight=dp(34);minimumHeight=dp(34);setPadding(dp(10),0,dp(10),0)
             setOnClickListener{onClick()}
         }
-        bar.addView(compactButton("设置"){controlDialog.show();update()},LinearLayout.LayoutParams(-2,-1))
+        fun barParams()=LinearLayout.LayoutParams(-2,-1).apply{marginStart=dp(5)}
+        bar.addView(compactButton("菜单"){controlDialog.show();update()},barParams())
         stop=compactButton("停止"){requestStop(true)}
-        bar.addView(stop,LinearLayout.LayoutParams(-2,-1))
-        bar.addView(compactButton("日志"){showLogs()},LinearLayout.LayoutParams(-2,-1))
-        layout.addView(bar,LinearLayout.LayoutParams(-1,dp(52)))
+        bar.addView(stop,barParams())
+        bar.addView(compactButton("日志"){showLogs()},barParams())
+        layout.addView(bar,LinearLayout.LayoutParams(-1,dp(40)))
 
         val controls=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL
@@ -249,7 +253,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
             setSelection(settings.getInt("quality",1).coerceIn(0,2))
         }
         controls.addView(TextView(this).apply{text="画质与流畅度";setTextColor(M3Ui.secondary)})
-        controls.addView(qualityChoice,LinearLayout.LayoutParams(-1,-2))
+        controls.addView(qualityChoice,LinearLayout.LayoutParams(-1,dp(52)).apply{topMargin=dp(7);bottomMargin=dp(6)})
         borderSwitch=Switch(this).apply{
             text="上下触控安全边框";isChecked=settings.getBoolean("safe_borders",false)
             setOnCheckedChangeListener{_,enabled->
@@ -265,7 +269,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         scaleChoice=Spinner(this).apply {
             adapter=ArrayAdapter(this@GraphicsActivity,android.R.layout.simple_spinner_dropdown_item,
                 listOf("自动适配（至少 480dp，推荐）","原手机 DPI","更紧凑（至少 520dp）"))
-            setSelection(0)
+            setSelection(settings.getInt("guest_scale",0).coerceIn(0,2))
         }
         section("渲染模式")
 
@@ -288,7 +292,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
             setSelection(settings.getInt("guest_gpu",1).coerceIn(0,2))
         }
         controls.addView(TextView(this).apply{text="Linux 来宾渲染（重启客户端生效）"})
-        controls.addView(guestGpuChoice,LinearLayout.LayoutParams(-1,-2))
+        controls.addView(guestGpuChoice,LinearLayout.LayoutParams(-1,dp(52)).apply{topMargin=dp(7);bottomMargin=dp(6)})
         section("手势")
         immersiveSwitch=Switch(this).apply{
             text="沉浸式全屏";isChecked=immersive
@@ -331,17 +335,34 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         }
         
         M3Ui.button(install);M3Ui.button(installApps);M3Ui.button(launch,true)
-        controls.addView(launch,LinearLayout.LayoutParams(-1,-2))
-        controls.addView(install,LinearLayout.LayoutParams(-1,-2))
-        controls.addView(installApps,LinearLayout.LayoutParams(-1,-2))
+        fun controlParams()=LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(7);bottomMargin=dp(2)}
+        controls.addView(launch,controlParams())
+        controls.addView(install,controlParams())
+        controls.addView(installApps,controlParams())
+        section("工作区 · 保留桌面会话")
+        controls.addView(Button(this).apply{
+            text="用户终端";M3Ui.button(this)
+            setOnClickListener{controlDialog.dismiss();startActivity(org.denialdroid.app.TerminalActivity.intent(this@GraphicsActivity,false))}
+        },controlParams())
+        controls.addView(Button(this).apply{
+            text="管理员终端";M3Ui.button(this)
+            setOnClickListener{controlDialog.dismiss();startActivity(org.denialdroid.app.TerminalActivity.intent(this@GraphicsActivity,true))}
+        },controlParams())
         controls.addView(Button(this).apply {
-            text="文件交换";M3Ui.button(this)
+            text="文件管理器";M3Ui.button(this)
             setOnClickListener{controlDialog.dismiss();startActivity(Intent(this@GraphicsActivity,org.denialdroid.app.SharedFilesActivity::class.java))}
-        },LinearLayout.LayoutParams(-1,-2))
+        },controlParams())
+        controls.addView(Button(this).apply {
+            text="返回工作台（不中断桌面）";M3Ui.button(this)
+            setOnClickListener{
+                controlDialog.dismiss()
+                startActivity(Intent(this@GraphicsActivity,org.denialdroid.app.MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+            }
+        },controlParams())
         controls.addView(Button(this).apply {
             text="停止并返回管理界面";M3Ui.button(this)
             setOnClickListener{controlDialog.dismiss();requestStop(true)}
-        },LinearLayout.LayoutParams(-1,-2))
+        },controlParams())
         controlDialog=AlertDialog.Builder(this)
             .setTitle("桌面设置")
             .setView(ScrollView(this).apply { addView(controls) })
@@ -565,12 +586,12 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
     override fun surfaceDestroyed(holder:SurfaceHolder){
         surfaceReady=false
         main.removeCallbacks(autoStart)
-        if(handle!=0L)WaylandNative.setSurface(handle,null,0,0,0,0)
+        if(handle!=0L){WaylandNative.touch(handle,3,0,0f,0f,android.os.SystemClock.uptimeMillis());WaylandNative.setSurface(handle,null,0,0,0,0)}
     }
     private fun requestStop(returnHome:Boolean){
         autoStartPending=false;main.removeCallbacks(autoStart)
         finishAfterStop=finishAfterStop||returnHome
-        if(worker==null){if(finishAfterStop)finish();return}
+        if(worker==null){if(finishAfterStop){isOpen=false;finish()};return}
         if(stopRequested)return
         stopRequested=true
         guestInputActive=false;updateGestureExclusions()
@@ -611,7 +632,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
                     worker=null;guestInputActive=false
                     if(!destroyed){
                         updateGestureExclusions();update()
-                        if(finishAfterStop)finish()
+                        if(finishAfterStop){isOpen=false;finish()}
                     }
                 }
             }
@@ -725,7 +746,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         }
     }
     override fun onDestroy(){
-        destroyed=true;stopRequested=true;guestInputActive=false;updateGestureExclusions();main.removeCallbacks(monitor);main.removeCallbacks(logDrain)
+        isOpen=false;destroyed=true;stopRequested=true;guestInputActive=false;updateGestureExclusions();main.removeCallbacks(monitor);main.removeCallbacks(logDrain)
         if(::controlDialog.isInitialized)controlDialog.dismiss()
         if(::logsDialog.isInitialized)logsDialog.dismiss()
         main.removeCallbacks(autoStart)

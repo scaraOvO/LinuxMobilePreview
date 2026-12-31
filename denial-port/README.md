@@ -137,3 +137,10 @@ Flutter wire KeyboardCommand 并沿既有 Smithay/XKB/Wayland text-input
 官方壁纸和外观设置的文档读写/订阅已接入 host session，输出尺寸仅报告真实
 Surface，尚不支持的系统控制不会冒充成功。验证边界见
 [INPUT-TEST-RESULTS.md](INPUT-TEST-RESULTS.md)。
+
+## 内置键盘避让（0018）
+
+仅 Android HostPresented 使用官方可配置 `osk.resizeApps=true` 默认值，
+保留旧用户的明确选择。官方 Flutter PanelMotion 驱动真实 Smithay
+xdg_toplevel 的窗口高度，关闭键盘时恢复；无 Android IME 或静态 UI
+模拟。窗口原有 fullscreen / keyboard-insets 协议行为保留。

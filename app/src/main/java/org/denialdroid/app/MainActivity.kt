@@ -11,42 +11,26 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.View
-import android.view.inputmethod.InputMethodManager
 import android.widget.*
-import com.termux.terminal.TerminalSession
-import com.termux.terminal.TerminalSessionClient
-import com.termux.terminal.TerminalColors
-import java.util.Properties
-import com.termux.view.TerminalView
-import com.termux.view.TerminalViewClient
 import java.io.InputStream
 
-class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
+class MainActivity : Activity() {
     private lateinit var fs:RootfsManager
     private lateinit var runtime:LinuxRuntime
     private lateinit var status:TextView
     private lateinit var detail:TextView
     private lateinit var progress:ProgressBar
-    private lateinit var logView:TextView
-    private lateinit var logScroll:ScrollView
-    private lateinit var terminal:TerminalView
     private lateinit var startUser:Button
     private lateinit var startRoot:Button
     private lateinit var setup:Button
     private lateinit var check:Button
     private lateinit var select:Button
     private lateinit var stop:Button
-    private lateinit var keys:LinearLayout
     private lateinit var graphics:Button
-    private var session:TerminalSession?=null
     @Volatile private var worker:Thread?=null
     private val main=Handler(Looper.getMainLooper())
     private val textLog=StringBuilder()
-    private var textSize=14
-    private var ctrl=false
     private var compatible=false
     @Volatile private var pendingOpenDesktop=false
 
@@ -54,11 +38,26 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
     private fun label(text:String,size:Float,color:Int=Color.rgb(28,42,50)):TextView =
         TextView(this).apply { this.text=text;textSize=size;setTextColor(color);setPadding(dp(4),dp(4),dp(4),dp(4)) }
     private fun button(text:String,action:()->Unit):Button=Button(this).apply { this.text=text;M3Ui.button(this);setOnClickListener{action()} }
-    private fun row(vararg items:View):LinearLayout=LinearLayout(this).apply {
-        orientation=LinearLayout.HORIZONTAL
-        items.forEach { addView(it,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f).apply{marginStart=dp(3);marginEnd=dp(3)}) }
+    private fun section(title:String)=label(title,13f,M3Ui.secondary).apply {
+        typeface=android.graphics.Typeface.create("sans-serif-medium",0);setPadding(dp(2),dp(14),0,dp(8))
     }
-
+    private fun spacing(top:Int=0,bottom:Int=8)=LinearLayout.LayoutParams(-1,-2).apply{
+        topMargin=dp(top);bottomMargin=dp(bottom)
+    }
+    private fun tile(title:String,subtitle:String,action:()->Unit):Button=button("$title\n$subtitle",action).apply{
+        M3Ui.tile(this);gravity=android.view.Gravity.CENTER_VERTICAL or android.view.Gravity.START
+        val display=android.text.SpannableString("$title\n$subtitle")
+        display.setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD),0,title.length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        display.setSpan(android.text.style.RelativeSizeSpan(.86f),title.length+1,display.length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        text=display
+    }
+    private fun row(vararg items:View)=LinearLayout(this).apply{
+        orientation=LinearLayout.HORIZONTAL
+        items.forEachIndexed { i,v -> addView(v,LinearLayout.LayoutParams(0,dp(82),1f).apply{
+            if(i>0)marginStart=dp(10)
+        }) }
+    }
+    override fun onResume(){super.onResume();if(::fs.isInitialized&&::graphics.isInitialized)refresh()}
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
         try { buildUi() }
@@ -81,70 +80,51 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         compatible=Build.VERSION.SDK_INT>=31 && Build.SUPPORTED_ABIS.contains("arm64-v8a")
         val layout=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL
-            setBackgroundColor(M3Ui.surface);setPadding(dp(16),dp(12),dp(16),dp(6))
+            setBackgroundColor(M3Ui.surface);setPadding(dp(20),dp(20),dp(20),dp(24))
         }
-        val title=label("Linux Mobile",28f,M3Ui.onSurface).apply{M3Ui.title(this,28f)}
+        val brand=label("LINUX MOBILE  /  0.4.1",12f,M3Ui.primary).apply{
+            letterSpacing=.11f;typeface=android.graphics.Typeface.create("sans-serif-medium",0)
+        }
+        layout.addView(brand)
+        val title=label("你的移动工作台",30f,M3Ui.onSurface).apply{M3Ui.title(this,30f);setPadding(0,dp(5),0,dp(2))}
         layout.addView(title)
-        layout.addView(label("原生 Linux · Android 宿主",13f,M3Ui.secondary))
+        layout.addView(label("在 Android 上运行真正的 Linux",14f,M3Ui.secondary).apply{setPadding(0,0,0,dp(16))})
         val card=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL;setPadding(dp(18),dp(14),dp(18),dp(14));background=M3Ui.shape(this@MainActivity,M3Ui.container,24)
+            orientation=LinearLayout.VERTICAL;setPadding(dp(20),dp(20),dp(20),dp(18))
+            background=M3Ui.shape(this@MainActivity,M3Ui.container,30)
         }
-        status=label("初始化…",17f,M3Ui.onSurface);card.addView(status)
+        card.addView(label("DEBIAN · ARM64",12f,M3Ui.primary).apply{letterSpacing=.08f})
+        status=label("初始化…",22f,M3Ui.onSurface).apply{M3Ui.title(this,22f)}
+        card.addView(status)
         detail=label("Debian ARM64 · 官方 Mobile Shell",13f,M3Ui.secondary);card.addView(detail)
         progress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { max=100;visibility=View.GONE }
-        card.addView(progress,LinearLayout.LayoutParams(-1,dp(6)))
-        layout.addView(card,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8);bottomMargin=dp(10)})
-        startUser=button("用户终端"){launch(false)}
-        startRoot=button("管理员终端"){launch(true)}
-        stop=button("停止 / 取消"){stopWork()}
-
-        setup=button("安装 / 修复环境"){installOrSetup()}
-        check=button("实际运行自检"){diagnose()}
-        select=button("导入 RootFS"){chooseArchive()}
+        card.addView(progress,LinearLayout.LayoutParams(-1,dp(5)).apply{topMargin=dp(6)})
         graphics=button("一键安装并启动"){
-            if(worker==null&&session==null){
-                if(fs.ready&&runtime.desktopInstalled()&&runtime.desktopAppsInstalled())openDesktop()
+            if(worker==null){
+                if(org.denialdroid.app.graphics.GraphicsActivity.isOpen||(fs.ready&&runtime.desktopInstalled()&&runtime.desktopAppsInstalled()))openDesktop()
                 else installOrSetup()
             }
         }
-        M3Ui.button(graphics,true);graphics.textSize=18f
-        layout.addView(graphics,LinearLayout.LayoutParams(-1,dp(58)).apply{bottomMargin=dp(8)})
-        layout.addView(row(startUser,button("文件交换"){startActivity(Intent(this,SharedFilesActivity::class.java))}))
-        layout.addView(row(stop,button("更多设置"){showAdvanced()}))
-        keys=row(
-            button("Esc"){session?.write("\u001b")},
-            button("Ctrl"){ctrl=!ctrl;append(if(ctrl)"Ctrl 已锁定，下次按键生效" else "Ctrl 已释放")},
-            button("Tab"){session?.write("\t")},
-            button("↑"){session?.write("\u001b[A")},
-            button("↓"){session?.write("\u001b[B")},
-            button("键盘"){keyboard()}
-        ).apply{visibility=View.GONE}
-        layout.addView(keys)
-        logView=label("Linux 进程输出与安装记录。",12f,Color.rgb(52,67,75)).apply {
-            typeface=android.graphics.Typeface.MONOSPACE;setTextIsSelectable(true)
-        }
-        logScroll=ScrollView(this).apply { isFillViewport=true;addView(logView) }
-        layout.addView(logScroll,LinearLayout.LayoutParams(-1,0,1f))
-        terminal=object : TerminalView(this@MainActivity,null) {
-            override fun updateSize() {
-                try { super.updateSize() }
-                catch(e:RuntimeException) { mTermSession=null; mEmulator=null; post { append("PTY 初始化失败：${e.message}"); endSession() } }
-                catch(e:LinkageError) { mTermSession=null; mEmulator=null; post { append("原生 PTY 库加载失败：${e.message}"); endSession() } }
-            }
-        }.apply {
-            visibility=View.GONE
-            setTerminalViewClient(this@MainActivity)
-            // TerminalView.setTypeface dereferences mRenderer. setTextSize initializes it.
-            setTextSize(dp(textSize))
-            setTypeface(android.graphics.Typeface.MONOSPACE)
-            setBackgroundColor(M3Ui.terminalBackground)
-            TerminalColors.COLOR_SCHEME.updateWith(Properties().apply{
-                setProperty("background","#0F171C");setProperty("foreground","#E5EDEA");setProperty("cursor","#90D9BC")
-            })
-            isFocusableInTouchMode=true
-        }
-        layout.addView(terminal,LinearLayout.LayoutParams(-1,0,1f))
-        setContentView(layout)
+        M3Ui.button(graphics,true);graphics.textSize=16f
+        card.addView(graphics,LinearLayout.LayoutParams(-1,dp(54)).apply{topMargin=dp(14)})
+        layout.addView(card,spacing(0,8))
+        layout.addView(section("工作区"))
+        startUser=tile("用户终端","Linux shell"){launch(false)}
+        startRoot=tile("管理员终端","Debian root"){launch(true)}
+        layout.addView(row(startUser,startRoot),LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(10)})
+        layout.addView(row(tile("文件管理器","Android ↔ Linux"){startActivity(Intent(this,SharedFilesActivity::class.java))},
+            tile("环境设置","安装与维护"){showAdvanced()}))
+        layout.addView(section("管理"))
+        setup=button("安装 / 修复环境"){installOrSetup()}
+        check=button("实际运行自检"){diagnose()}
+        select=button("导入 RootFS"){chooseArchive()}
+        stop=button("取消当前操作"){stopWork()}
+        val logs=button("运行与安装日志"){showLogs()}
+        M3Ui.button(logs,compact=true)
+        layout.addView(logs,spacing(0,10))
+        layout.addView(stop,spacing(0,8))
+        layout.addView(label("Linux Mobile Preview · 非官方移植",12f,M3Ui.secondary).apply{gravity=android.view.Gravity.CENTER;setPadding(0,dp(12),0,dp(4))})
+        setContentView(ScrollView(this).apply{isFillViewport=true;setBackgroundColor(M3Ui.surface);addView(layout)})
         if(!compatible){
             status.text="此版本仅支持 Android 12+ 的 ARM64 设备"
             append("ABI: ${Build.SUPPORTED_ABIS.joinToString()} · Android API ${Build.VERSION.SDK_INT}")
@@ -162,35 +142,35 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         main.post{
             textLog.append(message).append('\n')
             if(textLog.length>40000)textLog.delete(0,textLog.length-35000)
-            logView.text=textLog
-            if(logScroll.visibility==View.VISIBLE)logScroll.post{logScroll.fullScroll(View.FOCUS_DOWN)}
+            if(logDialog?.isShowing==true){logText?.text=textLog;logPane?.post{logPane?.fullScroll(View.FOCUS_DOWN)}}
         }
     }
     private fun refresh() {
         if(!compatible){status.text="仅支持 Android 12+ ARM64";return}
         status.text=when {
-            session!=null -> "Linux 真实终端运行中"
             worker!=null -> "正在操作 Linux 环境"
+            org.denialdroid.app.graphics.GraphicsActivity.isOpen -> "桌面会话已打开"
             fs.ready&&runtime.desktopInstalled()&&runtime.desktopAppsInstalled() -> "桌面已就绪"
             fs.ready -> "Debian 已准备 · 待完成桌面安装"
             else -> "准备安装 Linux"
         }
-        detail.text="Denial Mobile · Debian 13 ARM64 · 可用存储 ${fs.base.usableSpace/1024/1024} MiB"
+        detail.text="Denial Mobile · 可用存储 ${String.format(java.util.Locale.US,"%.1f",fs.base.usableSpace/1073741824.0)} GB"
         controls()
     }
     private fun controls(){
-        val idle=compatible&&worker==null&&session==null
+        val idle=compatible&&worker==null
         startUser.isEnabled=idle&&fs.ready
         startRoot.isEnabled=idle&&fs.ready
-        setup.isEnabled=idle
+        setup.isEnabled=idle&&!org.denialdroid.app.graphics.GraphicsActivity.isOpen
         select.isEnabled=idle&&!fs.ready
-        check.isEnabled=idle&&fs.ready
-        stop.isEnabled=worker!=null||session!=null
+        check.isEnabled=idle&&fs.ready&&!org.denialdroid.app.graphics.GraphicsActivity.isOpen
+        stop.isEnabled=worker!=null
+        stop.visibility=if(worker!=null)View.VISIBLE else View.GONE
         graphics.isEnabled=idle
-        graphics.text=if(fs.ready&&runtime.desktopInstalled()&&runtime.desktopAppsInstalled())"启动桌面" else "一键安装并启动"
+        graphics.text=if(org.denialdroid.app.graphics.GraphicsActivity.isOpen)"返回桌面" else if(fs.ready&&runtime.desktopInstalled()&&runtime.desktopAppsInstalled())"启动桌面" else "一键安装并启动"
     }
     private fun work(label:String,block:()->Unit) {
-        if(!compatible||worker!=null||session!=null)return
+        if(!compatible||worker!=null)return
         status.text=label;progress.visibility=View.VISIBLE;progress.isIndeterminate=true
         runtime.beginOperation()
         pendingOpenDesktop=false
@@ -207,8 +187,8 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         controls()
     }
     private fun openDesktop(){
-        if(!fs.ready||worker!=null||session!=null)return
-        startActivity(Intent(this,org.denialdroid.app.graphics.GraphicsActivity::class.java))
+        if(!fs.ready||worker!=null)return
+        startActivity(Intent(this,org.denialdroid.app.graphics.GraphicsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
     }
     private fun installOrSetup(source:InputStream?=null){
         work("正在准备 Linux 桌面"){
@@ -261,42 +241,24 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         }
     }
     private fun launch(rootMode:Boolean) {
-        if(!fs.ready||session!=null||worker!=null)return
-        // Run account check outside UI, then initialize genuine PTY.
-        work("启动 Linux 终端") {
-            runtime.prepare()
-            if(!rootMode && !runtime.ensureUser(::append))throw IllegalStateException("无法创建 Debian user；请先打开管理员终端查看")
-            val argv=runtime.shell(rootMode)
-            val env=runtime.environment()
-            main.post {
-                try{
-                    session=TerminalSession(runtime.proot.absolutePath,fs.base.absolutePath,argv,env,2000,this)
-                    terminal.visibility=View.VISIBLE
-                    logScroll.visibility=View.GONE
-                    keys.visibility=View.VISIBLE
-                    terminal.attachSession(session!!)
-                    terminal.requestFocus()
-                    keyboard()
-                    refresh()
-                }catch(e:Exception){append("PTY 启动失败：${e.message}");endSession()}
-            }
-        }
+        if(!fs.ready||worker!=null)return
+        startActivity(TerminalActivity.intent(this,rootMode))
     }
     private fun stopWork(){
-        if(worker!=null){pendingOpenDesktop=false;runtime.cancel();worker?.interrupt();append("取消已请求");return}
-        session?.let {
-            try{it.finishIfRunning()}catch(_:Exception){}
-            // onSessionFinished restores the manager screen.
-            append("已请求停止真实 Linux 终端")
-        }
+        if(worker!=null){pendingOpenDesktop=false;runtime.cancel();worker?.interrupt();append("取消已请求")}
     }
-    private fun endSession(){
-        session=null;terminal.mTermSession=null;terminal.mEmulator=null;terminal.visibility=View.GONE;logScroll.visibility=View.VISIBLE;keys.visibility=View.GONE
-        refresh()
-    }
-    private fun keyboard(){
-        terminal.requestFocus()
-        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(terminal,InputMethodManager.SHOW_IMPLICIT)
+    private var logDialog:AlertDialog?=null
+    private var logText:TextView?=null
+    private var logPane:ScrollView?=null
+    private fun showLogs(){
+        val t=TextView(this).apply{setPadding(dp(16),dp(10),dp(16),dp(10));setTextColor(M3Ui.onSurface);typeface=android.graphics.Typeface.MONOSPACE;textSize=12f;setTextIsSelectable(true);text=textLog.ifEmpty{"暂无安装日志"}}
+        val pane=ScrollView(this).apply{addView(t)}
+        logText=t;logPane=pane
+        logDialog=AlertDialog.Builder(this).setTitle("运行与安装日志")
+            .setView(pane).setPositiveButton("关闭",null)
+            .setNeutralButton("复制"){_,_->copy(textLog.toString())}.create()
+        logDialog?.show()
+        pane.post{pane.fullScroll(View.FOCUS_DOWN)}
     }
     private fun showAdvanced(){
         AlertDialog.Builder(this).setTitle("更多设置")
@@ -306,7 +268,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
     }
     private fun showInfo(){
         AlertDialog.Builder(this)
-            .setTitle("LinuxMobilePreview 0.4.0")
+            .setTitle("LinuxMobilePreview 0.4.1")
             .setMessage("非官方移植：真实 Debian 13 ARM64、Denial Mobile Shell。Dev15 真机通过 Adreno 650 GPU 至 Wayland 的双颜色像素验证；部分应用仍存在兼容性问题。\n\nPRoot 并非额外安全沙箱；仅安装可信 Linux 包。\n\n日志可从管理页复制。如网络下载失败，可导入固定 SHA-256 RootFS。")
             .setPositiveButton("复制日志"){_,_->copy(textLog.toString())}
             .setNeutralButton("崩溃诊断"){_,_->showCrashReport()}
@@ -326,51 +288,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
     override fun onDestroy(){
         worker?.interrupt()
         if(::runtime.isInitialized) runtime.cancel()
-        session?.finishIfRunning()
+        logDialog?.dismiss()
         super.onDestroy()
     }
-    // Real terminal callbacks, including touch, Android IME and clipboard.
-    override fun onTextChanged(changedSession:TerminalSession){if(session===changedSession)terminal.onScreenUpdated()}
-    override fun onTitleChanged(changedSession:TerminalSession){}
-    override fun onSessionFinished(finishedSession:TerminalSession){
-        if(session===finishedSession){append("Linux 终端退出码：${finishedSession.exitStatus}");endSession()}
-    }
-    override fun onCopyTextToClipboard(session:TerminalSession,text:String){copy(text)}
-    override fun onPasteTextFromClipboard(session:TerminalSession?){
-        val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val item=clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)
-        if(item!=null)session?.write(item.toString())
-    }
-    override fun onBell(session:TerminalSession){}
-    override fun onColorsChanged(session:TerminalSession){terminal.invalidate()}
-    override fun onTerminalCursorStateChange(state:Boolean){terminal.invalidate()}
-    override fun setTerminalShellPid(session:TerminalSession,pid:Int){append("PRoot 真实进程 PID $pid")}
-    override fun getTerminalCursorStyle():Int?=null
-    override fun onScale(scale:Float):Float{
-        if(scale>1.1f||scale<0.9f){textSize=(textSize+if(scale>1)1 else -1).coerceIn(8,32);terminal.setTextSize(dp(textSize));return 1f};return scale
-    }
-    override fun onSingleTapUp(e:MotionEvent){keyboard()}
-    override fun shouldBackButtonBeMappedToEscape()=false
-    override fun shouldEnforceCharBasedInput()=true
-    override fun shouldUseCtrlSpaceWorkaround()=false
-    override fun isTerminalViewSelected()=session!=null
-    override fun copyModeChanged(copyMode:Boolean){}
-    override fun onKeyDown(keyCode:Int,e:KeyEvent,session:TerminalSession?)=false
-    override fun onKeyUp(keyCode:Int,e:KeyEvent)=false
-    override fun onLongPress(event:MotionEvent)=false
-    override fun readControlKey():Boolean{val was=ctrl; ctrl=false;return was}
-    override fun readAltKey()=false
-    override fun readShiftKey()=false
-    override fun readFnKey()=false
-    override fun onCodePoint(codePoint:Int,ctrlDown:Boolean,session:TerminalSession?)=false
-    override fun onEmulatorSet(){}
-    override fun logError(tag:String,message:String){append("$tag: $message")}
-    override fun logWarn(tag:String,message:String){append("$tag: $message")}
-    override fun logInfo(tag:String,message:String){}
-    override fun logDebug(tag:String,message:String){}
-    override fun logVerbose(tag:String,message:String){}
-    override fun logStackTraceWithMessage(tag:String,message:String,e:Exception){append("$tag: $message · ${e.message}")}
-    override fun logStackTrace(tag:String,e:Exception){append("$tag: ${e.message}")}
-    override fun hasLogLevelDebug()=false
-    override fun hasLogLevelVerbose()=false
 }

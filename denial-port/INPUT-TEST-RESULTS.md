@@ -134,3 +134,70 @@ physical touch, wallpaper display and settings persistence work together.
   `host_settings_socket_serves_documents_and_rejects_hardware` is included
   in the source patch and cross-compilation of the test harness was started.
   It is not counted as a passed test until execution completes.
+
+### Additional 0017 test limitation
+
+The optional real Unix-listener test was executed on the cross-build host,
+but the environment rejected `socket(PF_UNIX, SOCK_STREAM|SOCK_CLOEXEC)`
+with EPERM, before the listener could bind (confirmed by the test-only
+runner system-call trace). This is not counted as a pass and is not evidence
+of an Android-specific settings failure. The genuine service still needs
+physical-device verification.
+
+## Mobile built-in keyboard avoidance (patch 0018)
+
+The upstream Flutter AOT already reports the keyboard panel's real settled
+logical height and animation duration via `KeyboardCommand::PanelMotion`.
+The genuine Rust dispatcher delivers this to `WaylandFrontend::set_keyboard_height`,
+which selects the actually focused mobile window, configures the existing
+Wayland toplevel above the keyboard and restores the previous focused window
+when the target changes or the panel closes. The previous Android host
+profile inherited upstream's disabled default `osk.resizeApps=false`,
+preventing this resize policy from being selected.
+
+0018 makes resizeApps true in **the host-presented settings native default
+layer only**. Thus old cached Flutter default false is overridden, normal
+Denial DRM sessions retain the upstream default, and an explicit persisted
+user setting false remains respected. The original SettingsManager handles
+the real settings document, revision, default layering and UI projection.
+Old user files save only differences from the then-effective defaults, so
+a user who never explicitly changed resizeApps follows the updated host
+default. This avoids destructive changes to existing Debian or settings.
+The Shell can also still turn the setting off explicitly.
+
+The actual mobile geometry code now shares `keyboard_adjusted_mobile_geometry`
+to keep the same width and upper/status-bar edge, reduce only the covered
+height, restore original geometry on close and clamp malformed/excessive
+heights. PanelMotion updates mark the real scene dirty, so the official
+Flutter AOT and hit-test projections receive fresh authoritative geometry.
+Full-screen requests and clients implementing Denial's own keyboard-insets
+protocol retain existing upstream handling instead of getting double
+resized. Ordinary terminals such as Kitty and foot are targeted through
+the keyboard-focus policy, not per-app simulated text overlays.
+
+Strict application of all 18 patches and the keyboard-avoidance structural
+test passed. New regression tests exercise the real SettingsManager's old
+default migration and explicit off persistence; actual geometry arithmetic;
+and the original xdg_toplevel.configure path with keyboard open and close.
+Device verification remains required: open terminal, type and enter a
+command with the built-in keyboard, ensure the real prompt remains visible,
+hide the keyboard and confirm original terminal height resumes.
+
+- 0018 complete locked/offline ARM64 GNU build passed in 2m26s (four existing
+  unused-code warnings); final stripped binary passes GNU interpreter,
+  64 KiB PT_LOAD ABI, actual presentation dependency, 0016/0017/0018
+  integration markers and test-only executable usage check.
+  Final SHA256:
+  `7cf8f0839bc11d6787599d70086713154cc4af2faeda1b23523ef9ad18458ae6`.
+- Actual GNU ARM64 Rust unit tests **3/3 passed** on the x86_64 build
+  host with the test-only user-mode runner:
+  - `host_keyboard_resize_defaults_upgrade_old_profile_and_preserve_explicit_choice`:
+    SettingsManager old cached false default upgrades to true, and a
+    subsequent explicit user false persists across process reload.
+  - `host_mobile_keyboard_reduces_client_geometry_and_restores_on_hide`:
+    actual geometry helper retains top/width, reserves 350 logical px,
+    restores the full original height and clamps an excessive height.
+  - `host_mobile_keyboard_open_and_hide_send_real_xdg_configures`:
+    actual Smithay Wayland protocol socketpair and XDG toplevel configure
+    produce 480×1000 → 480×650 → 480×1000. No physical Android
+    device or runtime emulation is claimed.

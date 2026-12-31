@@ -2,7 +2,7 @@
 
 **非官方 Denial Mobile Android 移植。** 无需 Root、刷机、AVF/KVM 或独立 Termux APK，
 在普通 Android 应用内原生执行 ARM64 Debian 与真实 Denial compositor、官方 Mobile Flutter AOT Shell。
-这里没有仿制 UI。当前为 0.4.0 发行版，仍有应用兼容性和 Android 集成限制。
+这里没有仿制 UI。当前为 0.4.1 发行版，仍有应用兼容性和 Android 集成限制。
 
 **真机里程碑：** Android 14 / Snapdragon 870 的 Dev15 真实 Adreno 650 GPU 到 Wayland SHM 两种像素均完整到达（mask=3）。Firefox 内容进程仍存在崩溃；不代表全部应用 GPU 可用。Beta1 优先日常 UI 和性能。
 
@@ -10,13 +10,15 @@
 
 ## 使用
 
+[下载 APK 与完整构建源码包](https://github.com/scaraOvO/LinuxMobilePreview/releases/tag/v0.4.1)。完整 `LinuxMobilePreview-0.4.1-source.zip` 包含用于直接构建的已编译来宾 ELF 与 Mesa 工件；GitHub 自动生成的 Source code 归档不包含这些大文件。
+
 - APK 仅适配 Android 12+ ARM64。正常安装，无需 Root。现有 Linux Mobile Preview（Dev4+）使用相同包 ID 和签名，可直接覆盖、保留新 Debian；旧 DenialDroid 安装是独立应用。
 - 首启下载官方固定版本 Debian 13.8 ARM64 根文件系统 30.3 MB，校验 SHA-256，支持导入同一份本地归档。建议准备 1–2 GiB 以上空间。
-- 新安装会自动准备已校验 Debian、基础工具、官方 Denial Mobile Shell、Settings 和 Kitty；完成后直接进入桌面。「一键安装并启动」用于重试。已有完整环境直接「启动桌面」，不重新解包或删除 Debian。高级修复、RootFS 导入和管理员终端位于更多设置。
-- 桌面工具栏只保留设置、停止和日志；默认沉浸式全屏。官方 Denial 自带键盘处理应用输入；不再提供 Android 桌面键盘入口，宿主用户终端仍可正常使用 Android 输入法。
+- 新安装会自动准备已校验 Debian、基础工具、官方 Denial Mobile Shell、Settings 和 Kitty；完成后直接进入桌面。「一键安装并启动」用于重试。已有完整环境直接「启动桌面」，不重新解包或删除 Debian。高级修复和 RootFS 导入位于环境设置；用户/管理员终端为独立工作区。
+- 桌面工具栏缩小为 40dp，只保留菜单、停止和日志；默认沉浸式全屏，系统栏临时覆盖，不占第二行显示空间。官方 Denial 自带键盘处理应用输入；不再提供 Android 桌面键盘入口，宿主用户终端仍可正常使用 Android 输入法。
 - 均衡模式默认 80% 实际来宾 framebuffer 尺寸，原分辨率和 65% 档位可选；可选上下安全边框。Android 强制系统手势不能完全封锁。
 - 独立的 Weston、GTK4、Rust 图形测试入口已从日常 UI 移除，自动 GPU 像素验证和开发测试保留。
-- 文件交换支持 Android SAF 与 Debian `/mnt/denialdroid`。
+- 文件管理器浏览 Debian `/mnt/denialdroid` 共享目录，使用 Android SAF 多文件导入、单个文件导出、新建目录、重命名和确认删除。
 
 ## Linux MVP
 
@@ -139,5 +141,9 @@ Dev14 的设备日志证实原 KGSL 补丁进入驱动但未收到宿主色块�
 - 一键安装自动依次准备 Debian、基础工具、官方桌面、Settings 与 Kitty。已有包与环境检查复用，只启动不重装；同一次安装复用新鲜 APT 索引。失败保留数据并允许重试。完整首次安装须真机验证，下载大小依赖官方包。
 - 恢复官方 Denial 私有 Settings 控制 socket，复用真实设置文档 get/apply/subscribe、wallpaper.status 和只读宿主输出状态。锁屏拒绝设置写入；不存在的 DRM/KMS 显示、系统权限控制返回 unavailable，不伪造成功。
 
-### 从 GitHub 源码构建
-Git 仓库包含文本源代码、上游补丁和构建脚本。0.4.0 的完整可构建源码归档（含校验过的 ARM64 deniald 和 Mesa 大型预编译工件）随 [Release](https://github.com/scaraOvO/LinuxMobilePreview/releases/tag/v0.4.0) 提供。开发构建可直接使用该归档，或按 BUILD.md 重建大型工件。
+### 0.4.1 日常工作区
+- 新的浅色工作台：独立卡片、宽松间距、主操作分层；40dp 桌面工具栏与沉浸式稳定系统栏布局。Android 强制手势仍可用。
+- 用户和管理员终端各有独立真实 PTY，会话返回后保留在应用进程中，重新打开接回；停止只针对所选终端。桌面菜单可进入终端、文件管理器或返回工作台而不主动结束桌面。Surface 暂时分离时保留 compositor 和最后实际来宾帧，重新附着后重新呈现。
+- 0018 为 HostPresented 的 Denial 官方移动端窗口避让默认开启；实际 `KeyboardCommand::PanelMotion` 驱动窗口 work-area、XDG configure，键盘收起恢复高度。保留已有显式关闭选择和普通 Linux DRM 默认设置。
+- Android 文件管理器使用真实 SAF，支持嵌套共享目录、文件类型和大小、批量导入、新建文件夹、重命名和确认删除。仅限共享目录，拒绝路径穿越及符号链接；不递归删除目录。
+- ARM64 GNU 真实 deniald 重新编译，Android 源码与本机测试；真机上的 Kitty/foot 键盘避让、终端返回、文件选择器和性能仍需验证。

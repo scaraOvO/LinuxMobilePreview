@@ -44,6 +44,23 @@ object M3Ui {
         button.elevation=0f;button.stateListAnimator=null
         button.typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL)
     }
+    fun tile(button:Button){
+        val c=button.context
+        fun outlined(color:Int)=GradientDrawable().apply{
+            setColor(color);cornerRadius=dp(c,22).toFloat()
+            setStroke(dp(c,1),Color.rgb(222,229,222))
+        }
+        val states=StateListDrawable().apply{
+            addState(intArrayOf(-android.R.attr.state_enabled),outlined(Color.rgb(236,239,235)))
+            addState(intArrayOf(),outlined(Color.rgb(255,255,252)))
+        }
+        button.background=RippleDrawable(ColorStateList.valueOf(Color.argb(35,39,103,83)),states,shape(c,Color.WHITE,22))
+        button.backgroundTintList=null;button.isAllCaps=false
+        button.setTextColor(ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled),intArrayOf()),intArrayOf(Color.rgb(119,129,123),onSurface)))
+        button.setPadding(dp(c,18),dp(c,12),dp(c,12),dp(c,12))
+        button.textSize=14f;button.elevation=0f;button.stateListAnimator=null
+        button.typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL)
+    }
     fun switch(view:Switch){
         view.setTextColor(onSurface)
         val states=arrayOf(intArrayOf(android.R.attr.state_checked),intArrayOf())

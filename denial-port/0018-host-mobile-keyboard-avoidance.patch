@@ -1,0 +1,248 @@
+--- a/compositor/src/bin/deniald/host_session.rs
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -52,7 +52,8 @@
+     };
+     info!(width=configured.width,height=configured.height,scale_120,refresh_millihz,"negotiated actual host geometry and nominal display refresh");
+     let mut event_loop=EventLoop::<RuntimeState>::try_new()?;
+-    let mut settings=settings::SettingsManager::load()?;
++    let mut settings=settings::SettingsManager::load_host_presented()?;
++    info!(resize_apps_above_keyboard=settings.resize_apps_above_keyboard(),"host keyboard resize preference loaded");
+     if settings.keyboard().compiled_layout_names().is_err() {
+         settings.replace_invalid_keyboard_with_default();
+     }
+--- a/compositor/src/bin/deniald/settings.rs
++++ b/compositor/src/bin/deniald/settings.rs
+@@ -290,6 +290,7 @@
+     let layers = starting_layers(
+         &system_defaults::candidates(),
+         shell_defaults_path().as_deref(),
++        false,
+     );
+     let user = match read_settings_file(&settings_path()?)? {
+         Some(bytes) => user_layer(&bytes)?,
+@@ -315,19 +316,31 @@
+ }
+ 
+ /// Denial's own complete document for this session's profile.
+-fn native_layer() -> Map<String, Value> {
++fn native_layer(host_keyboard_resize: bool) -> Map<String, Value> {
+     let (mut document, _, _) = default_document(denial_core::environment::mobile_shell_profile());
+     // A missing lock means locked upright.
+     document.insert(
+         "rotationLock".to_owned(),
+         serde_json::json!({"enabled": true, "orientation": 0}),
+     );
++    // Host mobile previews deliberately default to resizing the genuine
++    // Wayland app above the built-in keyboard. This native layer overrides
++    // the cached Flutter default, while an explicit user setting still
++    // overrides it; the DRM session retains its upstream default.
++    if host_keyboard_resize {
++        document
++            .entry("osk".to_owned())
++            .or_insert_with(|| Value::Object(Map::new()))
++            .as_object_mut()
++            .expect("default osk is an object")
++            .insert("resizeApps".to_owned(), Value::Bool(true));
++    }
+     document
+ }
+ 
+ /// The defaults a session starts with: the shell's from the last session,
+ /// Denial's own, and the system's. A layer that cannot be read is left out.
+-fn starting_layers(defaults_candidates: &[PathBuf], shell_path: Option<&Path>) -> DefaultLayers {
++fn starting_layers(defaults_candidates: &[PathBuf], shell_path: Option<&Path>, host_keyboard_resize: bool) -> DefaultLayers {
+     let system = match system_defaults::read(defaults_candidates) {
+         Ok(Some((path, bytes))) => match SystemDefaults::parse(&path, bytes) {
+             Ok(defaults) => Some(defaults),
+@@ -346,7 +359,7 @@
+         let bytes = read_settings_file(path).ok()??;
+         system_defaults::shell_layer(serde_json::from_slice(&bytes).ok()?).ok()
+     });
+-    DefaultLayers::new(shell, native_layer(), system)
++    DefaultLayers::new(shell, native_layer(host_keyboard_resize), system)
+ }
+ 
+ /// The user's file as a layer: older spellings of a key become the current
+@@ -1203,12 +1216,21 @@
+ 
+ impl SettingsManager {
+     pub(super) fn load() -> Result<Self, SettingsError> {
+-        let mut manager = Self::load_paths(StorePaths {
++        Self::load_with_native_policy(false)
++    }
++
++    #[cfg(feature = "host-presented")]
++    pub(super) fn load_host_presented() -> Result<Self, SettingsError> {
++        Self::load_with_native_policy(true)
++    }
++
++    fn load_with_native_policy(host_keyboard_resize: bool) -> Result<Self, SettingsError> {
++        let mut manager = Self::load_paths_with_native_policy(StorePaths {
+             settings: settings_path()?,
+             defaults_candidates: system_defaults::candidates(),
+             runtime: runtime_settings_path(),
+             shell_defaults: shell_defaults_path(),
+-        })?;
++        }, host_keyboard_resize)?;
+         let theme_syncer = super::application_theming::ThemeSyncer::new();
+         let initial_theme = theme_syncer
+             .as_ref()
+@@ -1254,8 +1276,13 @@
+         })
+     }
+ 
++    #[cfg(test)]
+     fn load_paths(paths: StorePaths) -> Result<Self, SettingsError> {
+-        let layers = starting_layers(&paths.defaults_candidates, paths.shell_defaults.as_deref());
++        Self::load_paths_with_native_policy(paths, false)
++    }
++
++    fn load_paths_with_native_policy(paths: StorePaths, host_keyboard_resize: bool) -> Result<Self, SettingsError> {
++        let layers = starting_layers(&paths.defaults_candidates, paths.shell_defaults.as_deref(), host_keyboard_resize);
+         let path = paths.settings;
+         let existing = read_settings_file(&path)?;
+         let empty = || Self {
+--- a/compositor/src/bin/deniald/settings/tests.rs
++++ b/compositor/src/bin/deniald/settings/tests.rs
+@@ -1951,6 +1951,36 @@
+ }
+ 
+ #[test]
++fn host_keyboard_resize_defaults_upgrade_old_profile_and_preserve_explicit_choice() {
++    let temporary = TemporaryDirectory::new("host-resize-defaults");
++    let mut old = SettingsManager::load_paths(store_paths(&temporary)).unwrap();
++    assert!(!old.resize_apps_above_keyboard());
++    // Simulate the previous AOT shell writing its default false declaration.
++    let mut before = effective(&old);
++    before["shellDefaults"] = serde_json::json!({"osk":{"resizeApps":false}});
++    before["osk"] = serde_json::json!({"resizeApps":false});
++    let update = old.prepare_shell_update(old.revision(), &before.to_string()).unwrap();
++    old.commit(update).unwrap();
++    drop(old);
++    let saved: Value = serde_json::from_slice(&fs::read(temporary.settings_path()).unwrap()).unwrap();
++    assert!(saved["osk"].get("resizeApps").is_none());
++    let mut host = SettingsManager::load_paths_with_native_policy(store_paths(&temporary), true).unwrap();
++    assert!(host.resize_apps_above_keyboard());
++    assert_eq!(effective(&host)["osk"]["resizeApps"], true);
++    assert_eq!(runtime_copy(&temporary)["osk"]["resizeApps"], true);
++
++    // An explicit toggle OFF in Settings must remain OFF on subsequent launches.
++    let mut changed = effective(&host);
++    changed["osk"]["resizeApps"] = Value::Bool(false);
++    let update = host.prepare_shell_update(host.revision(), &changed.to_string()).unwrap();
++    host.commit(update).unwrap();
++    drop(host);
++    let restarted = SettingsManager::load_paths_with_native_policy(store_paths(&temporary), true).unwrap();
++    assert!(!restarted.resize_apps_above_keyboard());
++    assert_eq!(effective(&restarted)["osk"]["resizeApps"], false);
++}
++
++#[test]
+ fn the_shell_declares_its_defaults_and_the_user_file_keeps_only_changes() {
+     let temporary = TemporaryDirectory::new("settings-shell-defaults");
+     let mut manager = SettingsManager::load_paths(store_paths(&temporary)).unwrap();
+--- a/compositor/src/bin/deniald/wayland_frontend/input.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/input.rs
+@@ -811,10 +811,16 @@
+             duration_ms,
+         } => {
+             let frontend = state.frontend_mut();
+-            frontend.set_keyboard_height(*height, *duration_ms);
++            let changed = frontend.set_keyboard_height(*height, *duration_ms);
+             let shown =
+                 frontend.software_keyboard_visible() && frontend.serves_external_input_method();
+             state.fcitx_keyboard.set_shown(shown);
++            if changed {
++                // The accepted native configure changes the authoritative
++                // client rectangle even before the client's next buffer.
++                // Publish it to the shell and its input projection promptly.
++                state.scene_sync.mark_dirty();
++            }
+             true
+         }
+         super::super::wire::KeyboardCommand::NextLayout => {
+--- a/compositor/src/bin/deniald/wayland_frontend/insets.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/insets.rs
+@@ -37,6 +37,16 @@
+ #[path = "insets/tests.rs"]
+ mod tests;
+ 
++/// Keep the top edge and width fixed; only the real client height changes.
++fn keyboard_adjusted_mobile_geometry(
++    mut geometry: Rectangle<i32, Logical>,
++    reserved_keyboard_height: u32,
++) -> Rectangle<i32, Logical> {
++    let height = i32::try_from(reserved_keyboard_height).unwrap_or(i32::MAX);
++    geometry.size.h = geometry.size.h.saturating_sub(height).max(1);
++    geometry
++}
++
+ pub(super) fn configure_mobile_toplevel(
+     toplevel: &ToplevelSurface,
+     size: Size<i32, Logical>,
+@@ -415,10 +425,12 @@
+ 
+     /// The shell's keyboard starts moving to `height` logical pixels over
+     /// `duration` milliseconds.
+-    pub(super) fn set_keyboard_height(&mut self, height: u32, duration: u32) {
++    pub(super) fn set_keyboard_height(&mut self, height: u32, duration: u32) -> bool {
++        let changed = self.keyboard_insets.height != height;
+         self.keyboard_insets.height = height;
+         self.send_keyboard_insets(duration);
+         self.refresh_keyboard_resize();
++        changed
+     }
+ 
+     /// Whether the shell should leave the window of root `surface` in place
+@@ -631,11 +643,12 @@
+         };
+         geometry.loc.y += top;
+         geometry.size.h -= top;
+-        if self.keyboard_insets.resized.as_ref() == Some(&root) {
+-            let height = i32::try_from(self.keyboard_insets.height).unwrap_or(i32::MAX);
+-            geometry.size.h = geometry.size.h.saturating_sub(height).max(1);
+-        }
+-        Some(geometry)
++        let reserved = if self.keyboard_insets.resized.as_ref() == Some(&root) {
++            self.keyboard_insets.height
++        } else {
++            0
++        };
++        Some(keyboard_adjusted_mobile_geometry(geometry, reserved))
+     }
+ 
+     fn mobile_fullscreen(&self, root: &WlSurface) -> bool {
+--- a/compositor/src/bin/deniald/wayland_frontend/insets/tests.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/insets/tests.rs
+@@ -203,6 +203,31 @@
+ }
+ 
+ #[test]
++fn host_mobile_keyboard_reduces_client_geometry_and_restores_on_hide() {
++    let available = Rectangle::new((0, 48).into(), (480, 1000).into());
++    let resized = keyboard_adjusted_mobile_geometry(available, 350);
++    assert_eq!(resized, Rectangle::new((0, 48).into(), (480, 650).into()));
++    assert_eq!(keyboard_adjusted_mobile_geometry(available, 0), available);
++    assert_eq!(keyboard_adjusted_mobile_geometry(available, u32::MAX).size.h, 1);
++}
++
++#[test]
++fn host_mobile_keyboard_open_and_hide_send_real_xdg_configures() {
++    let available = Rectangle::new((0, 48).into(), (480, 1000).into());
++    let mut fixture = Fixture::new(2);
++    fixture.configure((available.size.w, available.size.h));
++    let resized = keyboard_adjusted_mobile_geometry(available, 350);
++    let open = fixture.configure((resized.size.w, resized.size.h));
++    assert_eq!(&configure_event(&open)[2..4], &[480, 650]);
++    let serial = open.iter().find(|event| event[0] == 3).unwrap()[2];
++    fixture.request(3, 4, &[serial]);
++    fixture.request(2, 6, &[]);
++    let restored = keyboard_adjusted_mobile_geometry(available, 0);
++    let hide = fixture.configure((restored.size.w, restored.size.h));
++    assert_eq!(&configure_event(&hide)[2..4], &[480, 1000]);
++}
++
++#[test]
+ fn initial_configure_sets_exact_size_and_all_tiled_edges() {
+     let mut fixture = Fixture::new(2);
+     let events = fixture.configure((360, 752));

@@ -8,6 +8,7 @@
         android:allowBackup="false"
         android:usesCleartextTraffic="false"
         android:extractNativeLibs="true">
+        <activity android:name=".TerminalActivity" android:exported="false" android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode" android:windowSoftInputMode="adjustResize"/>
         <activity android:name=".SharedFilesActivity" android:exported="false"/>
         <activity android:name=".graphics.GraphicsActivity" android:exported="false" android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode" android:windowSoftInputMode="stateAlwaysHidden|adjustNothing"/>
         <activity android:name=".MainActivity" android:exported="true"

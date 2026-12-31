@@ -98,6 +98,9 @@ static void *render_main(void *opaque){
     ANativeWindow *active=NULL;
     uint64_t seen=UINT64_MAX;
     bool gl=false,force=false;
+    // Retain the most recent real guest frame across Surface detachment.
+    // The Wayland server continues receiving commits while Android shows another Activity.
+    uint8_t *last_pixels=NULL;size_t last_capacity=0;int last_w=0,last_h=0;
     char status[240]="waiting for real SHM frame";
     while(true){
         pthread_mutex_lock(&b->mutex);
@@ -108,6 +111,13 @@ static void *render_main(void *opaque){
         if(epoch!=seen){
             ANativeWindow *next=b->window;
             if(next)ANativeWindow_acquire(next);
+            // A static client may not submit another frame after returning.
+            // Re-present its last actual frame rather than showing a blank Surface.
+            if(next&&!b->pending&&last_pixels){
+                b->pending=last_pixels;b->pending_capacity=last_capacity;
+                b->pending_width=last_w;b->pending_height=last_h;
+                last_pixels=NULL;last_capacity=0;
+            }
             force=b->force_software;
             pthread_mutex_unlock(&b->mutex);
             dd_egl_close(&gpu);if(active)ANativeWindow_release(active);
@@ -137,11 +147,11 @@ static void *render_main(void *opaque){
         }
         if(!gl)paint(b,active,seen,pixels,w,h,status);
         pthread_mutex_lock(&b->mutex);
-        if(!b->spare){b->spare=pixels;b->spare_capacity=capacity;pixels=NULL;}
+        if(!b->spare&&last_pixels){b->spare=last_pixels;b->spare_capacity=last_capacity;last_pixels=NULL;}
         pthread_mutex_unlock(&b->mutex);
-        free(pixels);
+        free(last_pixels);last_pixels=pixels;last_capacity=capacity;last_w=w;last_h=h;
     }
-    dd_egl_close(&gpu);if(active)ANativeWindow_release(active);
+    dd_egl_close(&gpu);if(active)ANativeWindow_release(active);free(last_pixels);
     return NULL;
 }
 static void *server_main(void *opaque){
@@ -211,6 +221,7 @@ JNIEXPORT jboolean JNICALL Java_org_denialdroid_app_graphics_WaylandNative_touch
     struct bridge *b=(void*)(intptr_t)handle;if(!b)return JNI_FALSE;
     pthread_mutex_lock(&b->mutex);
     // Real guest output coordinates, accounting for any aspect-preserving margins.
+    if(action!=3&&(b->draw_w<=0||b->draw_h<=0)){pthread_mutex_unlock(&b->mutex);return JNI_FALSE;}
     if(b->draw_w>0&&b->draw_h>0){
         x=(x-b->draw_x)*(float)b->frame_width/b->draw_w;
         y=(y-b->draw_y)*(float)b->frame_height/b->draw_h;

@@ -240,3 +240,10 @@ XWayland、音频、Android 深度集成、性能优化与指标。
 - 真正上游 Denial ARM64 交叉编译、真实 wire keyboard Text/BackSpace/Return/Shift 按下/释放 FIFO 测试通过。设备上的官方键盘、Settings 实际效果、首次一键安装和停止未作真机确认。
 - 0017 私有设置控制服务的实际 host integration 结构回归通过；全 17 个补丁 strict apply、最终真实 ARM64 GNU deniald 构建与 stripped ELF 检查通过。最终 deniald SHA256 9e8e40267bda10e07237798e988cdf24206ef2f69e1efdd9fec1fa9db334395a；独立 socket 运行单测仍未计为通过。
 - APK 最终真实 ELF 与全部资产逐字节匹配，签名与前版相同，16KiB zipalign 通过。
+
+### 0.4.1
+- 33 项 JVM 单测全部通过，包括独立终端会话启动竞争、禁止对未启动 PID 0 发送信号，以及共享目录的多级浏览、导入导出、冲突、Unicode 文件名、符号链接/路径穿越拒绝和失败源清理。
+- 主机真实 Wayland server/client 协议测试通过：SHM FD、像素、frame/release、resize、触控与 pointer fallback，实际 UTF-8/emoji text-input-v3 commit/done。这不是 Android 真机键盘避让或 Surface 生命周期测试。
+- 18 个真实上游补丁 strict apply 通过，ARM64 GNU Denial 键盘避让实现完整交叉构建通过，新的来宾二进制 SHA256 `7cf8f0839bc11d6787599d70086713154cc4af2faeda1b23523ef9ad18458ae6`；详见 denial-port/INPUT-TEST-RESULTS.md。
+- Android 真实 JNI Wayland/GLES 桥重新交叉编译；保留真实最新帧用于 Surface 返回，完整 Android AAPT2/Javac/Kotlin/D8/NDK 打包。尚无可连接的真机，不能宣称实际设备视觉、窗口避让、文件选择器、两种 PTY 与并行桌面已获得物理设备验证。
+- 来宾 ARM64 GNU 实际单测 3/3 通过（开发机 test-only QEMU user runner，APK 无模拟器）：真实 SettingsManager 默认迁移/持久化、真实窗口避让几何、Smithay Wayland socketpair 的 XDG configure 序列 480×1000→480×650→480×1000。签名 v3 与前版证书相同，16KiB zipalign 和 APK 内全部资产/本地库逐字节比对通过。APK SHA256 `d5825aa84181ed49bffbb8dd20118f916957b38888c397a231aa40d0039ea6ad`。
