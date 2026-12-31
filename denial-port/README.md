@@ -123,3 +123,17 @@ socketpair 协议测试已通过双指、时间回绕、resize/cancel 等场景�
 保留原始行为，host 不伪造物理输出控制服务。该源码路径仍未证明内部
 Linux 窗口真正可用：应用启动调度、客户端输入路由、持续 frame tick
 及正确呈现反馈需继续实现；不将 host frame callback 冒称 KMS page flip。
+
+## 内置键盘（0016）
+
+HostPresented 入口现已接入真实上游 Shell 键盘服务，消费官方
+Flutter wire KeyboardCommand 并沿既有 Smithay/XKB/Wayland text-input
+及 Flutter editor 事务路由；不借用 Android 系统键盘，不放宽认证边界。
+回归检查和验证边界见 [INPUT-TEST-RESULTS.md](INPUT-TEST-RESULTS.md)。
+
+## 官方 Settings 设置服务（0017）
+
+使用同一上游真实私有 control socket 与 SettingsManager revision/commit。
+官方壁纸和外观设置的文档读写/订阅已接入 host session，输出尺寸仅报告真实
+Surface，尚不支持的系统控制不会冒充成功。验证边界见
+[INPUT-TEST-RESULTS.md](INPUT-TEST-RESULTS.md)。

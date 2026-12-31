@@ -19,7 +19,8 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
     private val temp = File(fs.base,"tmp").apply { mkdirs() }
     private val provision = File(fs.base,"provision").apply { mkdirs() }
     private val shm = File(fs.base,"shm").apply { mkdirs() }
-    @Volatile private var current: Process? = null
+    private val commands=CommandSupervisor()
+    fun beginOperation()=commands.begin()
 
     fun prepare() {
         check(proot.isFile && proot.canExecute()) { "ARM64 PRoot 未解压或无法执行：${proot.path}" }
@@ -35,6 +36,7 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
         installGuestAsset("guest-gpu-probe.py",false)
         installGuestAsset("guest-app-render-policy.py",false)
         installGuestAsset("start-guest-session.sh",false)
+        installGuestAsset("guest-session-runner.sh",false)
         fs.updateDns()
         GuestAccounts.ensure(fs.root.toPath())
     }
@@ -45,22 +47,20 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
         installGuestAsset("install-denial-preview.sh",false)
     }
 
-    fun installDenialPreview(emit:(String)->Unit):Int {
+    fun installDenialPreview(emit:(String)->Unit,refresh:Boolean=true):Int {
         prepareDenialPreview()
-        val update=refreshApt(emit)
-        if(update!=0)return update
+        if(refresh){val update=refreshApt(emit);if(update!=0)return update}
         return run(true,listOf("/bin/sh","/run/denialdroid/install-denial-preview.sh"),emit,false)
     }
 
-    fun installDenialApps(emit:(String)->Unit):Int {
+    fun installDenialApps(emit:(String)->Unit,refresh:Boolean=true):Int {
         prepareDenialPreview()
         installGuestAsset("install-denial-apps.sh",false)
         if(!File(fs.root,"opt/denialdroid/official-0.7.14/bundle/lib/libapp.so").isFile){
             emit("请先安装官方 Denial Shell。")
             return 1
         }
-        val update=refreshApt(emit)
-        if(update!=0)return update
+        if(refresh){val update=refreshApt(emit);if(update!=0)return update}
         return run(true,listOf("/bin/sh","/run/denialdroid/install-denial-apps.sh"),emit,false)
     }
 
@@ -159,29 +159,16 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
             useHome=rootMode || File(fs.root,"home/user").isDirectory)
 
     fun run(rootMode:Boolean, command:List<String>, emit:(String)->Unit, useHome:Boolean=true, graphicsDir:File?=null): Int {
-        check(current==null) { "Linux 命令正在执行" }
         val pb = ProcessBuilder(*args(rootMode,command,useHome,graphicsDir)).directory(fs.base).redirectErrorStream(true)
         pb.environment().clear()
         environment().forEach { val p=it.indexOf('=');pb.environment()[it.substring(0,p)]=it.substring(p+1) }
-        val p=pb.start();current=p
-        try {
-            p.inputStream.bufferedReader().useLines { lines -> lines.forEach { line -> emit(line) } }
-            return p.waitFor()
-        } finally {
-            try{
-                if(p.isAlive){
-                    p.destroy()
-                    try{if(!p.waitFor(2,TimeUnit.SECONDS))p.destroyForcibly()}
-                    catch(_:InterruptedException){p.destroyForcibly();Thread.currentThread().interrupt()}
-                }
-            }finally{current=null}
-        }
+        return commands.run({pb.start()},emit)
     }
 
-    fun cancel() {
-        val p=current ?: return
-        p.destroy()
-    }
+    fun cancel(graceMillis:Long=0)=commands.cancel(graceMillis)
+
+    fun desktopInstalled():Boolean=File(fs.root,"opt/denialdroid/official-0.7.14/bundle/lib/libapp.so").isFile
+    fun desktopAppsInstalled():Boolean=File(fs.root,"usr/lib/denial-apps/settings").canExecute()&&File(fs.root,"usr/bin/kitty").canExecute()
 
     private fun systemCaPem(): String {
         val store=KeyStore.getInstance("AndroidCAStore")

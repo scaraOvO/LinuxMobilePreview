@@ -1,0 +1,326 @@
+--- a/compositor/src/bin/deniald/host_session.rs
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -68,6 +68,26 @@
+     let (atlas,plan)=host.render_plan().ok_or("no host render plan")?;
+     let output=plan.output_id;
+     let snapshot=host.snapshot();
++    // Genuine upstream private settings socket. Host output geometry is
++    // negotiated from Android, and every hardware mutation is unsupported.
++    // No dummy DRM scanout or simulated brightness controls.
++    let control_server = if app_launch {
++        let initial = host_settings_output_state(&snapshot)?;
++        let (server, source) = OutputControlServer::start_host_settings(
++            initial,
++            frontend.settings.revision(),
++            frontend.settings.document_json()?,
++        )?;
++        event_loop.handle().insert_source(source, |event, _, state: &mut RuntimeState| {
++            if let ChannelEvent::Msg(request) = event {
++                state.receive_control(request);
++            }
++        })?;
++        Some(server)
++    } else {
++        None
++    };
++    let control_publisher = control_server.as_ref().map(OutputControlServer::publisher);
+     let context=egl_context::create_host_render_context()?;
+     let (sender,source)=channel();
+     event_loop.handle().insert_source(source,|event,_,state:&mut RuntimeState| match event {
+@@ -78,7 +98,8 @@
+         FlutterLaunchConfiguration {
+             bundle,offscreen_blit:false,debug_bundle:None,ui_workspace:None,
+         },
+-        sender,Some(frontend.socket_name().to_os_string()),None,None,
++        sender,Some(frontend.socket_name().to_os_string()),None,
++        control_server.as_ref().map(OutputControlServer::socket_path_os_string),
+         options.work_area.clone(),false,
+     )?;
+     presenter.map_geometry(&host)?;
+@@ -89,6 +110,8 @@
+         wayland:Some(frontend),
+         authentication:Some(runtime.authentication()),
+         clipboard:runtime.clipboard(),
++        output_control:control_publisher.clone(),
++        published_settings_document_revision:control_publisher.as_ref().map(|p| p.settings_document_revision()),
+         flutter_input:flutter_runtime::InputQueue::new(atlas.pixel_size),
+         ..RuntimeState::default()
+     };
+@@ -115,18 +138,26 @@
+             flutter_service_sync::synchronize_authentication_boundary(&mut state);
+             // Real upstream scene startup is required even when no Linux
+             // client is mapped: the initial empty publication establishes
+-            // Flutter's authoritative window list. Do not invent a KMS
+-            // OutputControlPublisher for this software preview.
++            // Flutter's authoritative window list. The control publisher
++            // contains only actual host geometry and supported settings.
+             if app_launch && completed>0 {
+                 // Upstream's real application dispatcher handles only queued
+                 // shell actions/launches (respecting the session lock). Do not
+                 // run any automatic desktop startup programs in this preview.
+                 flutter_settings_sync::synchronize_flutter_window_management(&mut runtime,&mut state)?;
++                // Settings writes from the same-user private socket must
++                // not change the locked session. Reject before native dispatch.
++                if state.secure_session_locked() {
++                    while let Some(request) = state.control.settings.pop_front() {
++                        let (_, reply) = request.into_parts();
++                        let _ = reply.send(Err(OutputControlFailure::new("locked", "session is locked")));
++                    }
++                }
+                 flutter_settings_sync::synchronize_settings(&mut runtime,&mut state)?;
+             } else {
+                 flutter_settings_sync::synchronize_flutter_window_commands(&mut runtime,&mut state)?;
+             }
+-            flutter_scene_sync::synchronize_flutter_scene(None,&mut runtime,&mut state)?;
++            flutter_scene_sync::synchronize_flutter_scene(control_publisher.as_ref(),&mut runtime,&mut state)?;
+             flutter_scene_sync::synchronize_flutter_input_layout(&mut runtime,&mut state)?;
+             // The official AOT shell queues OSK intents as KeyboardCommand
+             // wire messages. The host session owns its event loop, so it
+@@ -200,6 +231,56 @@
+     Ok(())
+ }
+ 
++/// Read-only topology from the real negotiated Android host output.
++/// Host topology is immutable until this session is restarted at new geometry.
++fn host_settings_output_state(
++    snapshot: &denial_core::topology::TopologySnapshot,
++) -> Result<output_control::OutputControlState, Box<dyn Error>> {
++    use output_control::{OutputControlCapabilities, OutputControlMode, OutputControlOutput, OutputControlState, OutputTransformName};
++    let mut outputs = Vec::new();
++    for spec in &snapshot.outputs {
++        let rect = spec.logical_rect();
++        let mode = OutputControlMode {
++            width: spec.mode.width,
++            height: spec.mode.height,
++            refresh_millihz: spec.refresh_millihz,
++            preferred: true,
++        };
++        outputs.push(OutputControlOutput {
++            monitor_id: i64::try_from(spec.id.0)?,
++            name: spec.name.clone(),
++            description: "Android host Surface".into(),
++            connected: true,
++            enabled: true,
++            powered: true,
++            x: spec.position.x,
++            y: spec.position.y,
++            logical_width: rect.width.round() as u32,
++            logical_height: rect.height.round() as u32,
++            physical_width_mm: None,
++            physical_height_mm: None,
++            scale: f64::from(spec.scale_120) / 120.0,
++            transform: OutputTransformName::Normal,
++            scrolling_layout_axis: Default::default(),
++            adaptive_sync_supported: false,
++            adaptive_sync: false,
++            current_mode: Some(mode),
++            modes: vec![mode],
++        });
++    }
++    Ok(OutputControlState {
++        capabilities: OutputControlCapabilities {
++            apply: false, enable: false, position: false, mode: false,
++            scale: false, transform: false, scrolling_layout_axis: false,
++            adaptive_sync: false, dpms: false, mirror: false, ten_bit: false,
++            persistent: false,
++        },
++        primary_output: snapshot.ticker.and_then(|id| snapshot.outputs.iter().find(|s| s.id == id)).map(|s| s.name.clone()),
++        outputs,
++        pending_confirmation: None,
++    })
++}
++
+ #[cfg(test)]
+ mod lifetime_tests {
+     use super::*;
+--- a/compositor/src/bin/deniald/output_control.rs
++++ b/compositor/src/bin/deniald/output_control.rs
+@@ -382,6 +382,7 @@
+     settings_documents: SettingsDocumentPublisher,
+     wallpaper: Arc<RwLock<Option<Vec<WallpaperSurface>>>>,
+     wallpaper_published: Arc<AtomicBool>,
++    host_settings_only: bool,
+ }
+ 
+ impl OutputControlPublisher {
+@@ -394,6 +395,7 @@
+             snapshot: Arc::new(RwLock::new(OutputControlSnapshot::new(initial))),
+             wallpaper: Arc::new(RwLock::new(None)),
+             wallpaper_published: Arc::new(AtomicBool::new(false)),
++            host_settings_only: false,
+             settings_documents: SettingsDocumentPublisher::new(
+                 settings_revision,
+                 settings_document,
+@@ -1635,20 +1637,49 @@
+         Self::start_at_with_settings(path, initial, settings_revision, settings_document)
+     }
+ 
++    /// Host mode exposes only the settings services actually owned by the
++    /// compositor. No DRM output, gamma, color or system-control mutations
++    /// can enter an event loop without the native hardware owners.
++    #[cfg(feature = "host-presented")]
++    pub(super) fn start_host_settings(
++        initial: OutputControlState,
++        settings_revision: u64,
++        settings_document: String,
++    ) -> Result<(Self, Channel<ControlEvent>), Box<dyn Error>> {
++        Self::start_at_with_scope(
++            default_socket_path()?,
++            initial,
++            settings_revision,
++            settings_document,
++            true,
++        )
++    }
++
+     fn start_at_with_settings(
+         socket_path: PathBuf,
+         initial: OutputControlState,
+         settings_revision: u64,
+         settings_document: String,
+     ) -> Result<(Self, Channel<ControlEvent>), Box<dyn Error>> {
++        Self::start_at_with_scope(socket_path, initial, settings_revision, settings_document, false)
++    }
++
++    fn start_at_with_scope(
++        socket_path: PathBuf,
++        initial: OutputControlState,
++        settings_revision: u64,
++        settings_document: String,
++        host_settings_only: bool,
++    ) -> Result<(Self, Channel<ControlEvent>), Box<dyn Error>> {
+         prepare_socket_path(&socket_path)?;
+         let listener = UnixListener::bind(&socket_path)?;
+         fs::set_permissions(&socket_path, Permissions::from_mode(0o600))?;
+         let metadata = fs::symlink_metadata(&socket_path)?;
+         listener.set_nonblocking(true)?;
+ 
+-        let publisher =
++        let mut publisher =
+             OutputControlPublisher::with_settings(initial, settings_revision, settings_document);
++        publisher.host_settings_only = host_settings_only;
+         let worker_publisher = publisher.clone();
+         let stopping = Arc::new(AtomicBool::new(false));
+         let worker_stopping = Arc::clone(&stopping);
+@@ -1991,6 +2022,17 @@
+     write_response(stream, &response)
+ }
+ 
++fn host_settings_method_supported(method: &str) -> bool {
++    matches!(
++        method,
++        "settings.document.get"
++            | "settings.document.apply"
++            | "settings.document.subscribe"
++            | "wallpaper.status"
++            | "outputs.get"
++    )
++}
++
+ fn handle_connection(
+     mut stream: UnixStream,
+     publisher: &OutputControlPublisher,
+@@ -2024,6 +2066,17 @@
+         );
+     }
+ 
++    if publisher.host_settings_only && !host_settings_method_supported(&request.method) {
++        return write_response(
++            &mut stream,
++            &error_response(
++                Some(request.id),
++                "unavailable",
++                "this control is not supported by the Android host-presented session",
++            ),
++        );
++    }
++
+     if request.method == "settings.document.subscribe" {
+         return stream_settings_documents(&mut stream, request.id, publisher, stopping);
+     }
+@@ -3300,6 +3353,85 @@
+     stream.flush()
+ }
+ 
++#[cfg(all(test, feature = "host-presented"))]
++mod host_settings_socket_tests {
++    use super::*;
++
++    #[test]
++    fn host_settings_socket_serves_documents_and_rejects_hardware() {
++        let directory = std::env::temp_dir().join(format!(
++            "denial-host-control-{}-{}", std::process::id(),
++            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
++        ));
++        DirBuilder::new().mode(0o700).create(&directory).unwrap();
++        let path = directory.join("control.sock");
++        let initial = OutputControlState {
++            capabilities: OutputControlCapabilities { apply: false, ..Default::default() },
++            primary_output: None,
++            outputs: Vec::new(),
++            pending_confirmation: None,
++        };
++        let (server, source) = OutputControlServer::start_at_with_scope(
++            path.clone(), initial, 7, "{}".into(), true,
++        ).unwrap();
++        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
++
++        fn ask(path: &Path, method: &str, params: Value) -> BufReader<UnixStream> {
++            let mut stream = UnixStream::connect(path).unwrap();
++            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
++            write_response(&mut stream, &json!({
++                "version": 1, "id": 1, "method": method, "params": params
++            })).unwrap();
++            BufReader::new(stream)
++        }
++        fn answer(reader: &mut BufReader<UnixStream>) -> Value {
++            let mut line = String::new();
++            assert!(reader.read_line(&mut line).unwrap() > 0);
++            serde_json::from_str(&line).unwrap()
++        }
++
++        let mut subscription = ask(&path, "settings.document.subscribe", json!({}));
++        assert_eq!(answer(&mut subscription)["result"]["revision"], 7);
++        let mut read = ask(&path, "settings.document.get", json!({}));
++        let ControlEvent::Settings(request) = source.recv().unwrap() else {
++            panic!("no genuine settings read reached the compositor control queue");
++        };
++        let (command, reply) = request.into_parts();
++        assert!(matches!(command, SettingsControlCommand::ReadDocument));
++        reply.send(Ok(json!({"revision": 7, "document": "{}"}))).unwrap();
++        assert_eq!(answer(&mut read)["result"]["revision"], 7);
++
++        let text = r#"{"wallpaper":"test"}"#;
++        let mut apply = ask(&path, "settings.document.apply", json!({
++            "expected_revision": 7, "document": text
++        }));
++        let ControlEvent::Settings(request) = source.recv().unwrap() else {
++            panic!("no genuine settings write reached the compositor control queue");
++        };
++        let (command, reply) = request.into_parts();
++        let SettingsControlCommand::WriteDocument { expected_revision, document } = command else {
++            panic!("wrong settings command");
++        };
++        assert_eq!(expected_revision, 7);
++        assert_eq!(document, text);
++        // Exercise the actual IPC and publisher; this test receiver represents
++        // the event loop. Production calls the real SettingsManager commit.
++        reply.send(Ok(json!({"revision": 8, "document": text}))).unwrap();
++        assert!(server.publisher().publish_settings_document(8, text.into()));
++        assert_eq!(answer(&mut apply)["result"]["revision"], 8);
++        assert_eq!(answer(&mut subscription)["result"]["revision"], 8);
++
++        let mut output = ask(&path, "outputs.apply", json!({}));
++        assert_eq!(answer(&mut output)["error"]["code"], "unavailable");
++        let mut system = ask(&path, "audio.set", json!({"percent": 20}));
++        assert_eq!(answer(&mut system)["error"]["code"], "unavailable");
++        drop(subscription);
++        drop(server);
++        assert!(!path.exists());
++        fs::remove_dir(directory).unwrap();
++    }
++}
++
+ #[cfg(test)]
+ mod shortcut_recording_tests {
+     use std::io::{self, BufRead, BufReader};

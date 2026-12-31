@@ -19,11 +19,11 @@ class SharedFilesActivity: Activity() {
         super.onCreate(state)
         base=RootfsManager(this).base.toPath()
         selected=state?.getString("selected")
-        val page=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(20,20,20,20)}
+        val page=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(M3Ui.surface);val pad=M3Ui.dp(this@SharedFilesActivity,16);setPadding(pad,pad,pad,pad)}
         fun button(title:String,action:()->Unit)=Button(this).apply{
-            text=title;isAllCaps=false;setOnClickListener{if(!busy)action()}
+            text=title;M3Ui.button(this);setOnClickListener{if(!busy)action()}
         }
-        page.addView(TextView(this).apply{text="Android ↔ Linux 文件交换";textSize=22f})
+        page.addView(TextView(this).apply{text="Android ↔ Linux 文件交换";M3Ui.title(this,24f)})
         page.addView(TextView(this).apply{text="Linux 路径：${SharedFiles.guestPath}\n只交换你主动选择的文件，不需要访问全部 Android 存储。"})
         status=TextView(this)
         page.addView(status)
@@ -48,7 +48,7 @@ class SharedFilesActivity: Activity() {
             if(names.isEmpty())files.addView(TextView(this).apply{text="暂无文件。导入 Android 文件，或在 Linux 中将文件复制到共享目录。"})
             names.forEach { file ->
                 files.addView(Button(this).apply{
-                    text="导出：$file";isAllCaps=false;setOnClickListener{
+                    text="导出：$file";M3Ui.button(this);setOnClickListener{
                         if(!busy){
                             selected=file
                             startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{

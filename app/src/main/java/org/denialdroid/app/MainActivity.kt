@@ -18,6 +18,8 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
+import com.termux.terminal.TerminalColors
+import java.util.Properties
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
 import java.io.InputStream
@@ -46,14 +48,15 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
     private var textSize=14
     private var ctrl=false
     private var compatible=false
+    @Volatile private var pendingOpenDesktop=false
 
     private fun dp(v:Int)=(v*resources.displayMetrics.density+0.5f).toInt()
     private fun label(text:String,size:Float,color:Int=Color.rgb(28,42,50)):TextView =
         TextView(this).apply { this.text=text;textSize=size;setTextColor(color);setPadding(dp(4),dp(4),dp(4),dp(4)) }
-    private fun button(text:String,action:()->Unit):Button=Button(this).apply { this.text=text;isAllCaps=false;setOnClickListener{action()} }
+    private fun button(text:String,action:()->Unit):Button=Button(this).apply { this.text=text;M3Ui.button(this);setOnClickListener{action()} }
     private fun row(vararg items:View):LinearLayout=LinearLayout(this).apply {
         orientation=LinearLayout.HORIZONTAL
-        items.forEach { addView(it,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f)) }
+        items.forEach { addView(it,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f).apply{marginStart=dp(3);marginEnd=dp(3)}) }
     }
 
     override fun onCreate(savedInstanceState:Bundle?) {
@@ -78,30 +81,36 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         compatible=Build.VERSION.SDK_INT>=31 && Build.SUPPORTED_ABIS.contains("arm64-v8a")
         val layout=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(244,246,250));setPadding(dp(8),dp(8),dp(8),dp(4))
+            setBackgroundColor(M3Ui.surface);setPadding(dp(16),dp(12),dp(16),dp(6))
         }
-        val title=row(label("Linux Mobile",24f,Color.rgb(34,75,74)),button("关于 / 日志"){ showInfo() })
+        val title=label("Linux Mobile",28f,M3Ui.onSurface).apply{M3Ui.title(this,28f)}
         layout.addView(title)
-        status=label("初始化…",15f);layout.addView(status)
-        detail=label("Debian ARM64 · 官方 Mobile Shell",12f,Color.rgb(88,104,112));layout.addView(detail)
+        layout.addView(label("原生 Linux · Android 宿主",13f,M3Ui.secondary))
+        val card=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL;setPadding(dp(18),dp(14),dp(18),dp(14));background=M3Ui.shape(this@MainActivity,M3Ui.container,24)
+        }
+        status=label("初始化…",17f,M3Ui.onSurface);card.addView(status)
+        detail=label("Debian ARM64 · 官方 Mobile Shell",13f,M3Ui.secondary);card.addView(detail)
         progress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { max=100;visibility=View.GONE }
-        layout.addView(progress,LinearLayout.LayoutParams(-1,dp(6)))
+        card.addView(progress,LinearLayout.LayoutParams(-1,dp(6)))
+        layout.addView(card,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8);bottomMargin=dp(10)})
         startUser=button("用户终端"){launch(false)}
         startRoot=button("管理员终端"){launch(true)}
         stop=button("停止 / 取消"){stopWork()}
-        layout.addView(row(startUser,stop,button("高级"){showAdvanced()}))
+
         setup=button("安装 / 修复环境"){installOrSetup()}
         check=button("实际运行自检"){diagnose()}
         select=button("导入 RootFS"){chooseArchive()}
-        layout.addView(row(setup,select))
-        graphics=button("启动桌面"){
-            if(worker==null&&session==null&&fs.ready)startActivity(Intent(this,org.denialdroid.app.graphics.GraphicsActivity::class.java))
+        graphics=button("一键安装并启动"){
+            if(worker==null&&session==null){
+                if(fs.ready&&runtime.desktopInstalled()&&runtime.desktopAppsInstalled())openDesktop()
+                else installOrSetup()
+            }
         }
-        graphics.setTextColor(Color.WHITE)
-        graphics.backgroundTintList=android.content.res.ColorStateList.valueOf(Color.rgb(38,103,98))
-        graphics.textSize=18f
-        layout.addView(graphics,LinearLayout.LayoutParams(-1,dp(58)).apply{topMargin=dp(8);bottomMargin=dp(5)})
-        layout.addView(button("文件交换"){startActivity(Intent(this,SharedFilesActivity::class.java))})
+        M3Ui.button(graphics,true);graphics.textSize=18f
+        layout.addView(graphics,LinearLayout.LayoutParams(-1,dp(58)).apply{bottomMargin=dp(8)})
+        layout.addView(row(startUser,button("文件交换"){startActivity(Intent(this,SharedFilesActivity::class.java))}))
+        layout.addView(row(stop,button("更多设置"){showAdvanced()}))
         keys=row(
             button("Esc"){session?.write("\u001b")},
             button("Ctrl"){ctrl=!ctrl;append(if(ctrl)"Ctrl 已锁定，下次按键生效" else "Ctrl 已释放")},
@@ -128,6 +137,10 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
             // TerminalView.setTypeface dereferences mRenderer. setTextSize initializes it.
             setTextSize(dp(textSize))
             setTypeface(android.graphics.Typeface.MONOSPACE)
+            setBackgroundColor(M3Ui.terminalBackground)
+            TerminalColors.COLOR_SCHEME.updateWith(Properties().apply{
+                setProperty("background","#0F171C");setProperty("foreground","#E5EDEA");setProperty("cursor","#90D9BC")
+            })
             isFocusableInTouchMode=true
         }
         layout.addView(terminal,LinearLayout.LayoutParams(-1,0,1f))
@@ -138,7 +151,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         } else {
             refresh()
             if(!fs.ready) {
-                append("首次启动自动下载 30.3 MB 的固定版本 Debian 13 官方 ARM64 根文件系统。可取消，也可导入同一份已校验文件。")
+                append("首次安装自动下载并校验 Debian 13 ARM64、基础工具和官方 Mobile Shell。安装后进入桌面；可随时取消，或在更多设置中导入根文件系统。")
                 main.postDelayed({if(!fs.ready && worker==null && compatible) installOrSetup()},400)
             }
         }
@@ -158,9 +171,9 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         status.text=when {
             session!=null -> "Linux 真实终端运行中"
             worker!=null -> "正在操作 Linux 环境"
-            fs.provisioned -> "Debian 已安装 · 基础工具已配置"
-            fs.ready -> "Debian 已解包 · 基础工具待安装或修复"
-            else -> "等待安装 Debian 13 ARM64"
+            fs.ready&&runtime.desktopInstalled()&&runtime.desktopAppsInstalled() -> "桌面已就绪"
+            fs.ready -> "Debian 已准备 · 待完成桌面安装"
+            else -> "准备安装 Linux"
         }
         detail.text="Denial Mobile · Debian 13 ARM64 · 可用存储 ${fs.base.usableSpace/1024/1024} MiB"
         controls()
@@ -173,30 +186,57 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         select.isEnabled=idle&&!fs.ready
         check.isEnabled=idle&&fs.ready
         stop.isEnabled=worker!=null||session!=null
-        graphics.isEnabled=idle&&fs.ready
+        graphics.isEnabled=idle
+        graphics.text=if(fs.ready&&runtime.desktopInstalled()&&runtime.desktopAppsInstalled())"启动桌面" else "一键安装并启动"
     }
     private fun work(label:String,block:()->Unit) {
         if(!compatible||worker!=null||session!=null)return
         status.text=label;progress.visibility=View.VISIBLE;progress.isIndeterminate=true
+        runtime.beginOperation()
+        pendingOpenDesktop=false
         worker=Thread({
             try { block() }
             catch(e:Exception){ append("操作中断或失败：${e.message ?: e.javaClass.simpleName}") }
             finally{
-                main.post{worker=null;progress.visibility=View.GONE;refresh()}
+                main.post{
+                    worker=null;progress.visibility=View.GONE;refresh()
+                    if(pendingOpenDesktop&&!isDestroyed){pendingOpenDesktop=false;openDesktop()}
+                }
             }
         },"DenialDroid-Worker").also{it.start()}
         controls()
     }
-    private fun installOrSetup(source:InputStream?=null) {
-        work(if(fs.ready)"正在通过 PRoot 配置 Debian" else "安装 Debian 13"){
-            if(!fs.ready)fs.install(source) { message,pct ->
-                main.post { status.text=message;progress.isIndeterminate=false;progress.progress=pct }
+    private fun openDesktop(){
+        if(!fs.ready||worker!=null||session!=null)return
+        startActivity(Intent(this,org.denialdroid.app.graphics.GraphicsActivity::class.java))
+    }
+    private fun installOrSetup(source:InputStream?=null){
+        work("正在准备 Linux 桌面"){
+            if(!fs.ready)fs.install(source){message,pct->
+                main.post{status.text=message;progress.isIndeterminate=false;progress.progress=pct}
             }
             runtime.prepare()
-            main.post{status.text="正在执行真实 apt-get（首次配置可能较久）";progress.isIndeterminate=true}
-            val rc=runtime.provision(::append)
-            append(if(rc==0)"基础工具配置完成。可打开用户终端，即使 Zim 网络模块未下载也可使用。"
-                   else "基础包安装退出码 $rc；Debian 已保留。可以先打开管理员终端排查，稍后点击安装/修复。")
+            var indexFresh=false
+            main.post{status.text="配置 Debian 基础环境";progress.isIndeterminate=true}
+            if(!fs.provisioned){
+                val rc=runtime.provision(::append)
+                if(rc!=0){append("基础工具安装未完成（退出码 $rc）。已保存 Debian，请点击重试。");return@work}
+                indexFresh=true
+            }
+            main.post{status.text="安装真实 Denial Mobile 桌面"}
+            if(!runtime.desktopInstalled()){
+                val rc=runtime.installDenialPreview(::append,!indexFresh)
+                if(rc!=0){append("桌面安装未完成（退出码 $rc），已保留数据。");return@work}
+                indexFresh=true
+            }
+            main.post{status.text="准备设置、终端及图形依赖"}
+            if(!runtime.desktopAppsInstalled()){
+                val rc=runtime.installDenialApps(::append,!indexFresh)
+                if(rc!=0){append("桌面应用安装未完成（退出码 $rc），请重试。");return@work}
+            }
+            if(Thread.currentThread().isInterrupted)return@work
+            append("Linux 桌面安装完成，即将启动。")
+            pendingOpenDesktop=true
         }
     }
     private fun chooseArchive(){
@@ -243,7 +283,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         }
     }
     private fun stopWork(){
-        if(worker!=null){runtime.cancel();worker?.interrupt();append("取消已请求");return}
+        if(worker!=null){pendingOpenDesktop=false;runtime.cancel();worker?.interrupt();append("取消已请求");return}
         session?.let {
             try{it.finishIfRunning()}catch(_:Exception){}
             // onSessionFinished restores the manager screen.
@@ -259,14 +299,14 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(terminal,InputMethodManager.SHOW_IMPLICIT)
     }
     private fun showAdvanced(){
-        AlertDialog.Builder(this).setTitle("高级管理")
-            .setItems(arrayOf("管理员终端","环境自检","关于 / 日志")){_,which->
-                when(which){0->if(startRoot.isEnabled)launch(true);1->if(check.isEnabled)diagnose();2->showInfo()}
-            }.setNegativeButton("取消",null).show()
+        AlertDialog.Builder(this).setTitle("更多设置")
+            .setItems(arrayOf("安装或修复环境","导入离线 RootFS","管理员终端","环境自检","关于与日志")){_,which->
+                when(which){0->if(setup.isEnabled)installOrSetup();1->if(select.isEnabled)chooseArchive();2->if(startRoot.isEnabled)launch(true);3->if(check.isEnabled)diagnose();4->showInfo()}
+            }.setNegativeButton("关闭",null).show()
     }
     private fun showInfo(){
         AlertDialog.Builder(this)
-            .setTitle("Linux Mobile Preview 0.4.0 Beta 1")
+            .setTitle("LinuxMobilePreview 0.4.0")
             .setMessage("非官方移植：真实 Debian 13 ARM64、Denial Mobile Shell。Dev15 真机通过 Adreno 650 GPU 至 Wayland 的双颜色像素验证；部分应用仍存在兼容性问题。\n\nPRoot 并非额外安全沙箱；仅安装可信 Linux 包。\n\n日志可从管理页复制。如网络下载失败，可导入固定 SHA-256 RootFS。")
             .setPositiveButton("复制日志"){_,_->copy(textLog.toString())}
             .setNeutralButton("崩溃诊断"){_,_->showCrashReport()}

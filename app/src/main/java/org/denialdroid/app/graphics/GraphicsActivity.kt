@@ -21,12 +21,6 @@ import android.view.WindowInsets
 import android.view.View
 import android.view.WindowManager
 import android.text.TextUtils
-import android.view.inputmethod.BaseInputConnection
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputConnection
-import android.view.inputmethod.InputMethodManager
-import android.text.InputType
-import android.view.KeyEvent
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -45,6 +39,7 @@ import org.denialdroid.app.EdgeRegion
 import org.denialdroid.app.EdgeInsets
 import org.denialdroid.app.SessionLog
 import org.denialdroid.app.CrashReports
+import org.denialdroid.app.M3Ui
 import java.io.File
 import java.util.UUID
 import java.util.Locale
@@ -64,7 +59,6 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
     private lateinit var launch:Button
     private lateinit var install:Button
     private lateinit var stop:Button
-    private lateinit var ime:Button
     private lateinit var qualityChoice:Spinner
     private lateinit var borderSwitch:Switch
     private var geometry:RenderGeometry?=null
@@ -87,7 +81,9 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
     private var pendingExport:String?=null
     private val exportRequest=4711
     private lateinit var immersiveSwitch:Switch
-    private var immersive=false
+    private var immersive=true
+    private var finishAfterStop=false
+    @Volatile private var desktopProcessStarting=false
     private var guestInputActive=false
     private var resumed=false
     private var fullScreenInitialized=false
@@ -101,7 +97,14 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
     private var logOverflow=0
     private val logDrain=Runnable { drainLogs() }
     private var serverError:String?=null
-    private var destroyed=false
+    @Volatile private var destroyed=false
+    private val autoStart=Runnable{
+        if(!destroyed&&autoStartPending&&worker==null&&surfaceReady&&handle!=0L){
+            autoStartPending=false
+            if(runtime.desktopInstalled())launchClient()
+            else {controlDialog.show();update()}
+        }
+    }
     private fun dp(v:Int)=(v*resources.displayMetrics.density+0.5f).toInt()
     private val monitor=object:Runnable{
         override fun run(){
@@ -112,8 +115,9 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
     }
     override fun onCreate(savedInstanceState:Bundle?){
         super.onCreate(savedInstanceState)
-        // Return to the proven non-edge-to-edge startup path. Immersion is
-        // an explicit session-only action after the real Surface is ready.
+        // No Android text editor exists in the desktop Activity. The official
+        // Denial keyboard owns desktop input, without Android IME resizing.
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
         try { createUi() }
         catch(e:Exception){ showStartupFailure(e) }
         catch(e:LinkageError){ showStartupFailure(e) }
@@ -128,7 +132,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         }})
         layout.addView(Button(this).apply{text="返回管理界面";setOnClickListener{finish()}})
         layout.addView(ScrollView(this).apply{addView(TextView(this@GraphicsActivity).apply{
-            text="Wayland 图形实验启动失败：\n$report";setTextColor(Color.rgb(28,42,50));setTextIsSelectable(true)
+            text="Wayland 图形实验启动失败：\n$report";setTextColor(M3Ui.onSurface);setTextIsSelectable(true)
         })},LinearLayout.LayoutParams(-1,0,1f))
         setContentView(layout)
     }
@@ -142,7 +146,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
             val decor=window.decorView
             val flags=View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             decor.systemUiVisibility=if(immersive)(decor.systemUiVisibility or flags) else (decor.systemUiVisibility and flags.inv())
-            window.setSoftInputMode(if(immersive)WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING else WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
         }catch(e:RuntimeException){
             CrashReports.record(this,"Immersive system bars",e);immersive=false
             if(::immersiveSwitch.isInitialized && immersiveSwitch.isChecked)immersiveSwitch.isChecked=false
@@ -195,45 +199,44 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
     }
     private fun createUi(){
         fs=RootfsManager(this);runtime=LinuxRuntime(this,fs)
+        immersive=getSharedPreferences("graphics",MODE_PRIVATE).getBoolean("immersive_default",true)
         graphicsDir=File(fs.base,"wl-"+UUID.randomUUID().toString().take(8))
         check(graphicsDir.mkdir()){ "无法创建私有 Wayland 目录" }
         Os.chmod(graphicsDir.absolutePath,448) // 0700
         val layout=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL;setBackgroundColor(Color.rgb(244,246,250))
+            orientation=LinearLayout.VERTICAL;setBackgroundColor(M3Ui.surface)
         }
         // Only a small, stable toolbar consumes preview space. Dialogs do
         // not re-layout the live Surface or invalidate its negotiated epoch.
         val bar=LinearLayout(this).apply {
             orientation=LinearLayout.HORIZONTAL
             gravity=Gravity.CENTER_VERTICAL
-            setPadding(dp(4),0,dp(4),0)
+            setPadding(dp(8),dp(3),dp(8),dp(3));setBackgroundColor(M3Ui.surface)
         }
         status=TextView(this).apply {
-            setTextColor(Color.rgb(28,42,50));textSize=13f
+            setTextColor(M3Ui.onSurface);textSize=13f
             maxLines=2;ellipsize=TextUtils.TruncateAt.END
             setPadding(dp(4),0,dp(4),0)
         }
         bar.addView(status,LinearLayout.LayoutParams(0,-1,1f))
         fun compactButton(label:String,onClick:()->Unit)=Button(this,null,android.R.attr.borderlessButtonStyle).apply {
-            text=label;isAllCaps=false;textSize=13f
-            minimumWidth=0;minWidth=0;minimumHeight=dp(40);minHeight=0
-            setPadding(dp(8),0,dp(8),0)
+            text=label;M3Ui.button(this,compact=true)
+            minimumWidth=0;minWidth=0
             setOnClickListener{onClick()}
         }
         bar.addView(compactButton("设置"){controlDialog.show();update()},LinearLayout.LayoutParams(-2,-1))
-        stop=compactButton("停止"){stopRequested=true;runtime.cancel();worker?.interrupt()}
+        stop=compactButton("停止"){requestStop(true)}
         bar.addView(stop,LinearLayout.LayoutParams(-2,-1))
-        bar.addView(compactButton("键盘"){showIme()},LinearLayout.LayoutParams(-2,-1))
         bar.addView(compactButton("日志"){showLogs()},LinearLayout.LayoutParams(-2,-1))
-        layout.addView(bar,LinearLayout.LayoutParams(-1,dp(44)))
+        layout.addView(bar,LinearLayout.LayoutParams(-1,dp(52)))
 
         val controls=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL
-            setPadding(dp(18),dp(8),dp(18),dp(12))
+            setPadding(dp(18),dp(8),dp(18),dp(12));setBackgroundColor(M3Ui.surface)
         }
         fun section(title:String){
             controls.addView(TextView(this).apply{
-                text=title;textSize=16f;setTextColor(Color.rgb(38,103,98))
+                text=title;textSize=16f;setTextColor(M3Ui.primary)
                 setPadding(0,dp(14),0,dp(5))
                 setTypeface(null,android.graphics.Typeface.BOLD)
             },LinearLayout.LayoutParams(-1,-2))
@@ -245,7 +248,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
                 listOf("清晰 · 100%","均衡 · 80%（推荐）","省电 / 流畅 · 65%"))
             setSelection(settings.getInt("quality",1).coerceIn(0,2))
         }
-        controls.addView(TextView(this).apply{text="真实 Linux 渲染分辨率（停止桌面后调整）"})
+        controls.addView(TextView(this).apply{text="画质与流畅度";setTextColor(M3Ui.secondary)})
         controls.addView(qualityChoice,LinearLayout.LayoutParams(-1,-2))
         borderSwitch=Switch(this).apply{
             text="上下触控安全边框";isChecked=settings.getBoolean("safe_borders",false)
@@ -256,31 +259,29 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
                 }
             }
         }
+        M3Ui.switch(borderSwitch)
         controls.addView(borderSwitch,LinearLayout.LayoutParams(-1,-2))
         controls.addView(TextView(this).apply{text="上下各留 20dp，减少从 Android 屏幕边缘开始的手势误触。系统强制退出手势仍保留。";textSize=12f})
         scaleChoice=Spinner(this).apply {
             adapter=ArrayAdapter(this@GraphicsActivity,android.R.layout.simple_spinner_dropdown_item,
                 listOf("自动适配（至少 480dp，推荐）","原手机 DPI","更紧凑（至少 520dp）"))
-            setSelection(settings.getInt("guest_scale",0).coerceIn(0,2))
+            setSelection(0)
         }
         section("渲染模式")
-        controls.addView(TextView(this).apply {text="Denial 显示缩放（重启客户端生效）"})
-        controls.addView(scaleChoice,LinearLayout.LayoutParams(-1,-2))
+
         gpuChoice=Spinner(this).apply {
             adapter=ArrayAdapter(this@GraphicsActivity,android.R.layout.simple_spinner_dropdown_item,
                 listOf("自动 Android EGL/GLES（推荐）","CPU SHM 软件呈现"))
             val settings=getSharedPreferences("graphics",MODE_PRIVATE)
-            setSelection(if(settings.getBoolean("cpu_present",false))1 else 0)
+            setSelection(0)
             onItemSelectedListener=object:android.widget.AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent:android.widget.AdapterView<*>?) {}
                 override fun onItemSelected(parent:android.widget.AdapterView<*>?,view:android.view.View?,position:Int,id:Long){
-                    settings.edit().putBoolean("cpu_present",position==1).apply()
-                    if(handle!=0L)WaylandNative.setSoftware(handle,position==1)
+                    if(handle!=0L)WaylandNative.setSoftware(handle,false)
                 }
             }
         }
-        controls.addView(TextView(this).apply {text="宿主 Surface 呈现后端（不是 Linux GPU 驱动）"})
-        controls.addView(gpuChoice,LinearLayout.LayoutParams(-1,-2))
+
         guestGpuChoice=Spinner(this).apply{
             adapter=ArrayAdapter(this@GraphicsActivity,android.R.layout.simple_spinner_dropdown_item,
                 listOf("软件兼容","Shell GPU + 应用软件（推荐）","Shell + 应用 GPU（自动验证）"))
@@ -294,18 +295,20 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
             setOnCheckedChangeListener{_,enabled->
                 if(worker!=null)return@setOnCheckedChangeListener
                 immersive=enabled
+                settings.edit().putBoolean("immersive_default",enabled).apply()
                 fullScreenInitialized=true
                 applyBars();updateGestureExclusions()
                 appendLog("Android 沉浸模式："+if(immersive)"开启（本次会话）" else "关闭")
 
             }
         }
+        M3Ui.switch(immersiveSwitch)
         controls.addView(immersiveSwitch,LinearLayout.LayoutParams(-1,-2))
         controls.addView(TextView(this).apply{
             text="停止桌面后可开启全屏；Android 仍保留系统退出手势。"
             textSize=12f;setPadding(0,dp(4),0,dp(5))
         },LinearLayout.LayoutParams(-1,-2))
-        section("桌面")
+        section("桌面管理")
         install=Button(this).apply {
             text="安装 / 修复 Denial 桌面";isAllCaps=false
             setOnClickListener{controlDialog.dismiss();installClient();showLogs()}
@@ -313,10 +316,6 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         launch=Button(this).apply {
             text="启动桌面";isAllCaps=false
             setOnClickListener{controlDialog.dismiss();launchClient()}
-        }
-        ime=Button(this).apply {
-            text="打开 Android 输入法";isAllCaps=false
-            setOnClickListener{controlDialog.dismiss();showIme()}
         }
         installApps=Button(this).apply {
             text="安装 Settings 与 Kitty";isAllCaps=false
@@ -331,48 +330,28 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
             }
         }
         
+        M3Ui.button(install);M3Ui.button(installApps);M3Ui.button(launch,true)
+        controls.addView(launch,LinearLayout.LayoutParams(-1,-2))
         controls.addView(install,LinearLayout.LayoutParams(-1,-2))
         controls.addView(installApps,LinearLayout.LayoutParams(-1,-2))
-        controls.addView(launch,LinearLayout.LayoutParams(-1,-2))
-        controls.addView(ime,LinearLayout.LayoutParams(-1,-2))
         controls.addView(Button(this).apply {
-            text="Android ↔ Linux 文件交换";isAllCaps=false
+            text="文件交换";M3Ui.button(this)
             setOnClickListener{controlDialog.dismiss();startActivity(Intent(this@GraphicsActivity,org.denialdroid.app.SharedFilesActivity::class.java))}
         },LinearLayout.LayoutParams(-1,-2))
         controls.addView(Button(this).apply {
-            text="停止并返回 Android 管理界面";isAllCaps=false
-            setOnClickListener{controlDialog.dismiss();stopRequested=true;runtime.cancel();worker?.interrupt();finish()}
+            text="停止并返回管理界面";M3Ui.button(this)
+            setOnClickListener{controlDialog.dismiss();requestStop(true)}
         },LinearLayout.LayoutParams(-1,-2))
         controlDialog=AlertDialog.Builder(this)
             .setTitle("桌面设置")
             .setView(ScrollView(this).apply { addView(controls) })
             .setNegativeButton("关闭",null)
             .create()
-        display=object:SurfaceView(this@GraphicsActivity){
-            override fun onCheckIsTextEditor()=true
-            override fun onCreateInputConnection(outAttrs:EditorInfo):InputConnection {
-                outAttrs.inputType=InputType.TYPE_CLASS_TEXT
-                outAttrs.imeOptions=EditorInfo.IME_FLAG_NO_EXTRACT_UI
-                return object:BaseInputConnection(this,false){
-                    private var composing=""
-                    override fun setComposingText(text:CharSequence?,newCursorPosition:Int):Boolean{
-                        // Keep IME composition local; only actual committed UTF-8 is sent.
-                        composing=text?.toString().orEmpty();return true
-                    }
-                    override fun commitText(text:CharSequence?,newCursorPosition:Int):Boolean{
-                        composing="";return sendText(text?.toString().orEmpty())
-                    }
-                    override fun finishComposingText():Boolean{
-                        val t=composing;composing="";return t.isEmpty()||sendText(t)
-                    }
-                    override fun deleteSurroundingText(beforeLength:Int,afterLength:Int):Boolean{
-                        // No guessed keystrokes. Until actual delete protocol is wired, refuse.
-                        composing="";return false
-                    }
-                    override fun sendKeyEvent(event:KeyEvent):Boolean = false
-                }
-            }
-        }.apply{
+        controlDialog.setOnShowListener{
+            controlDialog.window?.setBackgroundDrawable(M3Ui.shape(this,M3Ui.surface,28))
+            controlDialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.let{M3Ui.button(it)}
+        }
+        display=SurfaceView(this@GraphicsActivity).apply{
             isFocusable=true;isFocusableInTouchMode=true
             holder.setFormat(PixelFormat.RGBA_8888);holder.addCallback(this@GraphicsActivity)
         }
@@ -398,6 +377,11 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
             .setPositiveButton("关闭",null)
             .create()
         setContentView(layout)
+        // Apply immersion only after view attachment; auto launch is debounced
+        // until the final system-bar-adjusted Surface dimensions are observed.
+        layout.post{
+            if(!destroyed){fullScreenInitialized=true;applyBars()}
+        }
         appendLog("Linux Mobile · 真实 Denial 桌面 / Debian ARM64。")
         fun bindChoice(spinner:Spinner,key:String,resize:Boolean=false){
             spinner.onItemSelectedListener=object:android.widget.AdapterView.OnItemSelectedListener{
@@ -528,6 +512,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
             appendLog("宿主实际呈现："+renderer)
         }
         val summary=when {
+            stopRequested&&worker!=null -> "正在停止桌面…"
             serverError!=null -> "桌面异常 · 查看日志"
             handle==0L -> "准备显示…"
             worker==null -> "桌面已停止"
@@ -537,8 +522,11 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         if(status.text.toString()!=summary)status.text=summary
         install.isEnabled=handle!=0L&&serverError==null&&worker==null&&fs.ready
         launch.isEnabled=handle!=0L&&serverError==null&&worker==null&&fs.ready
-        stop.isEnabled=worker!=null
-        ime.isEnabled=handle!=0L&&serverError==null
+        stop.isEnabled=!stopRequested||worker==null
+        stop.text=if(worker==null)"返回" else if(stopRequested)"停止中" else "停止"
+        install.visibility=if(!runtime.desktopInstalled())View.VISIBLE else View.GONE
+        installApps.visibility=if(!runtime.desktopAppsInstalled())View.VISIBLE else View.GONE
+        launch.visibility=if(worker==null)View.VISIBLE else View.GONE
         immersiveSwitch.isEnabled=worker==null&&surfaceReady&&handle!=0L
         qualityChoice.isEnabled=worker==null
         borderSwitch.isEnabled=worker==null
@@ -554,10 +542,12 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
             if(handle==0L){
                 handle=WaylandNative.start(File(graphicsDir,"wayland-0").absolutePath)
                 check(handle!=0L){"无法绑定私有 Wayland socket"}
-                WaylandNative.setSoftware(handle,gpuChoice.selectedItemPosition==1)
+                WaylandNative.setSoftware(handle,false)
                 appendLog("真实 Wayland server 已创建，等待实际 Linux 客户端。")
             }
-            val render=RenderGeometry.choose(width,height,resources.displayMetrics.density,qualityChoice.selectedItemPosition,scaleChoice.selectedItemPosition)
+            // Keep the current guest resolution across transient system bars
+            // and Surface recreation. Only change it when the desktop is idle.
+            val render=if(worker!=null&&geometry!=null)geometry!! else RenderGeometry.choose(width,height,resources.displayMetrics.density,qualityChoice.selectedItemPosition,scaleChoice.selectedItemPosition)
             geometry=render
             check(WaylandNative.setSurface(handle,holder.surface,width,height,render.width,render.height)){"ANativeWindow 设置失败"}
             appendLog("渲染分辨率：${render.width}×${render.height}（宿主 ${width}×${height}）")
@@ -568,33 +558,29 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         }
         update()
         if(autoStartPending&&serverError==null&&handle!=0L){
-            autoStartPending=false
-            main.post {
-                if(!destroyed&&worker==null&&surfaceReady){
-                    if(File(fs.root,"opt/denialdroid/official-0.7.14/bundle/lib/libapp.so").isFile)launchClient()
-                    else controlDialog.show()
-                }
-            }
+            main.removeCallbacks(autoStart)
+            main.postDelayed(autoStart,280)
         }
     }
     override fun surfaceDestroyed(holder:SurfaceHolder){
         surfaceReady=false
+        main.removeCallbacks(autoStart)
         if(handle!=0L)WaylandNative.setSurface(handle,null,0,0,0,0)
     }
-    private fun showIme(){
-        display.requestFocus()
-        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(display,InputMethodManager.SHOW_IMPLICIT)
-        appendLog("输入法提交仅送给启用了真实 Wayland text-input-v3 的聚焦应用。simple-shm 不接受文本。")
-    }
-    private fun sendText(text:String):Boolean{
-        if(text.isEmpty())return true
-        if(handle==0L)return false
-        return try{
-            val accepted=WaylandNative.text(handle,text.toByteArray(Charsets.UTF_8))
-            if(!accepted)appendLog("文本未排队：客户端未启用聚焦 text-input-v3，或系统不支持。")
-            accepted
-        }
-        catch(e:LinkageError){appendLog("当前构建未启用 text-input-v3");false}
+    private fun requestStop(returnHome:Boolean){
+        autoStartPending=false;main.removeCallbacks(autoStart)
+        finishAfterStop=finishAfterStop||returnHome
+        if(worker==null){if(finishAfterStop)finish();return}
+        if(stopRequested)return
+        stopRequested=true
+        guestInputActive=false;updateGestureExclusions()
+        // Only this private graphical session receives the stop marker.
+        try{File(graphicsDir,".linuxmobile-stop").createNewFile()}catch(e:Exception){appendLog("停止标记写入失败：${e.message}")}
+        val graceful=desktopProcessStarting
+        runtime.cancel(if(graceful)4000 else 0)
+        if(!graceful)worker?.interrupt()
+        appendLog("正在停止实际桌面进程，等待退出…")
+        update()
     }
     private fun sendTouch(e:MotionEvent):Boolean{
         if(handle==0L||!surfaceReady)return false
@@ -613,11 +599,22 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
     }
     private fun work(block:()->Unit){
         if(worker!=null||handle==0L)return
-        stopRequested=false
+        stopRequested=false;desktopProcessStarting=false;finishAfterStop=false
+        File(graphicsDir,".linuxmobile-stop").delete()
+        runtime.beginOperation()
         worker=Thread({
             try{runtime.prepare();block()}
             catch(e:Exception){if(stopRequested||e is InterruptedException)appendLog("已停止") else appendLog("失败：${e.message ?: e.javaClass.simpleName}")}
-            finally{main.post{worker=null;guestInputActive=false;updateGestureExclusions();update()}}
+            finally{
+                desktopProcessStarting=false
+                main.post{
+                    worker=null;guestInputActive=false
+                    if(!destroyed){
+                        updateGestureExclusions();update()
+                        if(finishAfterStop)finish()
+                    }
+                }
+            }
         },"DenialDroid-WaylandClient").also{it.start()}
         update()
     }
@@ -638,7 +635,7 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         val tryGuestGpu=gpuMode!=0
         val density=resources.displayMetrics.density
         val scaleMode=scaleChoice.selectedItemPosition
-        val scale120=RenderGeometry.choose(display.width.coerceAtLeast(1),display.height.coerceAtLeast(1),density,qualityChoice.selectedItemPosition,scaleMode).scale120
+        val scale120=geometry?.scale120?:RenderGeometry.choose(display.width.coerceAtLeast(1),display.height.coerceAtLeast(1),density,qualityChoice.selectedItemPosition,scaleMode).scale120
         val refresh=((display.display?.refreshRate ?:60f)*1000).toInt().coerceIn(1000,500000)
         work{
             val preview=true
@@ -712,6 +709,8 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
                         (if(guestGpu)guestGpuEnv else listOf("LIBGL_ALWAYS_SOFTWARE=1","EGL_PLATFORM=surfaceless"))+listOf(
                         "/bin/sh","/run/denialdroid/start-guest-session.sh","/run/denialdroid/deniald-preview","--wayland","--no-xwayland","--no-polkit-agent",
                         "--flutter-bundle","/opt/denialdroid/official-0.7.14/bundle")
+            desktopProcessStarting=true
+            if(stopRequested)return@work
             setGuestInput(true)
             val rc=runtime.run(false,command,::appendLog,true,graphicsDir)
             appendLog("真实客户端退出码 $rc")
@@ -729,9 +728,20 @@ class GraphicsActivity:Activity(),SurfaceHolder.Callback {
         destroyed=true;stopRequested=true;guestInputActive=false;updateGestureExclusions();main.removeCallbacks(monitor);main.removeCallbacks(logDrain)
         if(::controlDialog.isInitialized)controlDialog.dismiss()
         if(::logsDialog.isInitialized)logsDialog.dismiss()
-        if(::runtime.isInitialized)runtime.cancel();worker?.interrupt()
-        if(handle!=0L){WaylandNative.stop(handle);handle=0}
-        try{if(::graphicsDir.isInitialized)RootfsArchive.deleteTree(graphicsDir.toPath())}catch(_:Exception){}
+        main.removeCallbacks(autoStart)
+        val sessionWorker=worker
+        val oldHandle=handle;handle=0
+        if(::graphicsDir.isInitialized)try{File(graphicsDir,".linuxmobile-stop").createNewFile()}catch(_:Exception){}
+        if(::runtime.isInitialized)runtime.cancel(if(desktopProcessStarting)4000 else 0)
+        if(!desktopProcessStarting)sessionWorker?.interrupt()
+        // Native renderer shutdown can block on Surface swap; keep it off UI.
+        Thread({
+            try{
+                if(oldHandle!=0L)WaylandNative.stop(oldHandle)
+                sessionWorker?.join(6500)
+                if(sessionWorker?.isAlive!=true&&::graphicsDir.isInitialized)RootfsArchive.deleteTree(graphicsDir.toPath())
+            }catch(_:Exception){}
+        },"LinuxMobile-Cleanup").apply{isDaemon=true;start()}
         super.onDestroy()
     }
 }

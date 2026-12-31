@@ -233,3 +233,10 @@ XWayland、音频、Android 深度集成、性能优化与指标。
 - Android NDK ARM64 JNI 编译、25 项 JVM 测试通过。
 - SHM 快速路径和尾部像素颜色/透明度的本机精确比较通过；真实 Wayland 共享内存及输入回调测试通过。
 - Beta1 真实手机 UI、边框手势、性能和 GPU 应用仍待实测；未虚构 FPS、温度或内存结果。
+
+### 0.4.0
+- 27 项 JVM 测试全部通过：含真实子进程取消、启动竞争防护，以及此前 RootFS、日志、像素几何、文件交换测试。
+- 私有 stop marker 实际启动并终止故意忽略 TERM 的 host guest-runner 子进程；提前停止不启动子进程。
+- 真正上游 Denial ARM64 交叉编译、真实 wire keyboard Text/BackSpace/Return/Shift 按下/释放 FIFO 测试通过。设备上的官方键盘、Settings 实际效果、首次一键安装和停止未作真机确认。
+- 0017 私有设置控制服务的实际 host integration 结构回归通过；全 17 个补丁 strict apply、最终真实 ARM64 GNU deniald 构建与 stripped ELF 检查通过。最终 deniald SHA256 9e8e40267bda10e07237798e988cdf24206ef2f69e1efdd9fec1fa9db334395a；独立 socket 运行单测仍未计为通过。
+- APK 最终真实 ELF 与全部资产逐字节匹配，签名与前版相同，16KiB zipalign 通过。

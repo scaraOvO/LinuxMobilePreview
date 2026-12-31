@@ -46,7 +46,7 @@ fi
 if ! command -v dbus-daemon >/dev/null; then
   echo "Guest D-Bus unavailable; continue without it."
   set +e
-  "$@"
+  /bin/sh /run/denialdroid/guest-session-runner.sh "$XDG_RUNTIME_DIR/.linuxmobile-stop" "$@"
   exit "$?"
 fi
 # Real Debian system-bus policy; privilege transition may fail under PRoot.
@@ -68,6 +68,6 @@ if wait_socket "$dir/session" "$session_pid"; then
 else echo "Guest session D-Bus failed to start; continuing without bus"; fi
 # Keep daemon lifetime scoped to the actual client. Failure preserves baseline.
 set +e
-"$@"
+/bin/sh /run/denialdroid/guest-session-runner.sh "$XDG_RUNTIME_DIR/.linuxmobile-stop" "$@"
 rc=$?
 exit "$rc"

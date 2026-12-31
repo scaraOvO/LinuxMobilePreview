@@ -16,6 +16,8 @@ readelf -d "$tmp" | grep 'libdenialdroid_present.so'
 # deniald with the old Dev3 output-only transport, or publish old code
 # under a new preview version.
 readelf --dyn-syms -W "$tmp" | grep 'UND.*dwp_enable_touch'
+strings "$tmp" | grep -F "official shell keyboard service active in host-presented session"
+strings "$tmp" | grep -F "this control is not supported by the Android host-presented session"
 readelf -h "$(dirname "$dest")/libdenialdroid_present.so" | grep AArch64
 readelf --dyn-syms -W "$(dirname "$dest")/libdenialdroid_present.so" | grep 'GLOBAL.*dwp_enable_touch'
 mv "$tmp" "$dest"

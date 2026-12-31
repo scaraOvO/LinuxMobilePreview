@@ -2,7 +2,7 @@
 
 **非官方 Denial Mobile Android 移植。** 无需 Root、刷机、AVF/KVM 或独立 Termux APK，
 在普通 Android 应用内原生执行 ARM64 Debian 与真实 Denial compositor、官方 Mobile Flutter AOT Shell。
-这里没有仿制 UI。当前为 0.4.0-beta1 预发行版，仍有应用兼容性和 Android 集成限制。
+这里没有仿制 UI。当前为 0.4.0 发行版，仍有应用兼容性和 Android 集成限制。
 
 **真机里程碑：** Android 14 / Snapdragon 870 的 Dev15 真实 Adreno 650 GPU 到 Wayland SHM 两种像素均完整到达（mask=3）。Firefox 内容进程仍存在崩溃；不代表全部应用 GPU 可用。Beta1 优先日常 UI 和性能。
 
@@ -12,9 +12,9 @@
 
 - APK 仅适配 Android 12+ ARM64。正常安装，无需 Root。现有 Linux Mobile Preview（Dev4+）使用相同包 ID 和签名，可直接覆盖、保留新 Debian；旧 DenialDroid 安装是独立应用。
 - 首启下载官方固定版本 Debian 13.8 ARM64 根文件系统 30.3 MB，校验 SHA-256，支持导入同一份本地归档。建议准备 1–2 GiB 以上空间。
-- 管理页选择「启动桌面」。若已有官方 Shell，Surface 准备完后自动启动；首次在设置中安装 / 修复桌面。
-- 桌面工具栏保留设置、键盘、停止和日志。日志独立显示、支持复制与导出 TXT。停止后可调整分辨率、缩放、GPU 模式或可选上下 20dp 安全边框。
-- 均衡模式默认 80% 实际来宾 framebuffer 尺寸，原分辨率和 65% 档位可选。逻辑 DPI 同比适配。Android 强制系统手势不能完全封锁。
+- 新安装会自动准备已校验 Debian、基础工具、官方 Denial Mobile Shell、Settings 和 Kitty；完成后直接进入桌面。「一键安装并启动」用于重试。已有完整环境直接「启动桌面」，不重新解包或删除 Debian。高级修复、RootFS 导入和管理员终端位于更多设置。
+- 桌面工具栏只保留设置、停止和日志；默认沉浸式全屏。官方 Denial 自带键盘处理应用输入；不再提供 Android 桌面键盘入口，宿主用户终端仍可正常使用 Android 输入法。
+- 均衡模式默认 80% 实际来宾 framebuffer 尺寸，原分辨率和 65% 档位可选；可选上下安全边框。Android 强制系统手势不能完全封锁。
 - 独立的 Weston、GTK4、Rust 图形测试入口已从日常 UI 移除，自动 GPU 像素验证和开发测试保留。
 - 文件交换支持 Android SAF 与 Debian `/mnt/denialdroid`。
 
@@ -131,5 +131,13 @@ Dev14 的设备日志证实原 KGSL 补丁进入驱动但未收到宿主色块�
 - ARM64 SHM 像素转换采用 NEON；整屏匹配走快速路径；稳定尺寸复用像素和 mailbox 缓冲区；无变化提交仍回复 Wayland callback，但跳过重绘。批处理日志，减少主线程唤醒。
 - 尚无 Beta1 真机帧率或能耗测量。保留软件兼容模式，首次启动自动验证 GPU。
 
+### 0.4.0
+- 宿主采用原生 Android Material 3 风格色彩、圆角和交互状态，简化设置；用户终端使用深色实际 ANSI 配色。
+- 默认沉浸式全屏在 Surface 准备后设置，等稳定尺寸启动；桌面 Activity 不再创建 Android InputConnection，不弹宿主键盘。已运行桌面在临时系统栏/Surface 尺寸变化时保留真实 guest 分辨率，避免不必要的重新配置。
+- 修复 Denial 自带键盘队列：上游 0016 补丁在 host-presented 真实事件循环恢复官方 synchronize_shell_keyboard，处理真实 focused seat 的 text 与 key 事件，保留鉴权约束。实际 ARM64 GNU 二进制已重编译；真机输入仍待确认。
+- 停止按钮向本会话私有运行目录写停止标记，实际 guest runner 处理 TERM/KILL，停止后返回管理页；进程等待和日志读线程分离，防止 stdout 持有导致 UI 无法停止。主机实际进程停止测试通过。
+- 一键安装自动依次准备 Debian、基础工具、官方桌面、Settings 与 Kitty。已有包与环境检查复用，只启动不重装；同一次安装复用新鲜 APT 索引。失败保留数据并允许重试。完整首次安装须真机验证，下载大小依赖官方包。
+- 恢复官方 Denial 私有 Settings 控制 socket，复用真实设置文档 get/apply/subscribe、wallpaper.status 和只读宿主输出状态。锁屏拒绝设置写入；不存在的 DRM/KMS 显示、系统权限控制返回 unavailable，不伪造成功。
+
 ### 从 GitHub 源码构建
-Git 仓库包含完整的文本源代码、上游补丁和构建脚本。0.4.0-beta1 的完整可构建源码归档（包括校验过的 ARM64 deniald 和 Mesa 大型预编译工件）随 [预发行版](https://github.com/scaraOvO/LinuxMobilePreview/releases/tag/v0.4.0-beta1) 提供。开发构建可直接使用该归档，或按 BUILD.md 的脚本重建大型工件。
+Git 仓库包含文本源代码、上游补丁和构建脚本。0.4.0 的完整可构建源码归档（含校验过的 ARM64 deniald 和 Mesa 大型预编译工件）随 [Release](https://github.com/scaraOvO/LinuxMobilePreview/releases/tag/v0.4.0) 提供。开发构建可直接使用该归档，或按 BUILD.md 重建大型工件。

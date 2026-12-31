@@ -1,0 +1,88 @@
+--- a/compositor/src/bin/deniald/host_session.rs
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -96,6 +96,7 @@
+         runtime.enable_host_timed_vsync();
+         runtime.set_outputs_visible(true)?;
+         presenter.enable_touch()?;
++        info!("official shell keyboard service active in host-presented session");
+         let start=Instant::now();
+         let mut completed=0u64;
+         let mut client_tick_sequence=0u64;
+@@ -127,6 +128,12 @@
+             }
+             flutter_scene_sync::synchronize_flutter_scene(None,&mut runtime,&mut state)?;
+             flutter_scene_sync::synchronize_flutter_input_layout(&mut runtime,&mut state)?;
++            // The official AOT shell queues OSK intents as KeyboardCommand
++            // wire messages. The host session owns its event loop, so it
++            // must service those messages just like the KMS session does.
++            // Reuse Denial's actual secure focus, XKB, Wayland text-input
++            // and Flutter-editor dispatcher (including lock-screen input).
++            flutter_service_sync::synchronize_shell_keyboard(&mut runtime,&mut state)?;
+             for event in presenter.dispatch(&runtime,&host,Duration::ZERO)? {
+                 match event {
+                     HostPresentationEvent::Complete{frame,current:true,..}=>{
+--- a/compositor/src/bin/deniald/wire/tests.rs
++++ b/compositor/src/bin/deniald/wire/tests.rs
+@@ -1316,6 +1316,62 @@
+     builder.finished_data().to_vec()
+ }
+ 
++// A real shell intent sequence must reach the dispatcher queue in order.
++#[test]
++fn host_osk_queue_delivers_text_and_named_keys_in_order() {
++    let mut bridge = bridge();
++    bridge
++        .handle(&keyboard_command(
++            fb::KeyboardCommandKind::Text,
++            Some("keyboard-ok"),
++            None,
++            0,
++        ))
++        .unwrap();
++    for (key, flags) in [
++        ("BackSpace", 0),
++        ("Return", 0),
++        ("Shift_L", KEYBOARD_PRESSED),
++        ("Shift_L", KEYBOARD_RELEASED),
++    ] {
++        bridge
++            .handle(&keyboard_command(
++                fb::KeyboardCommandKind::Key,
++                None,
++                Some(key),
++                flags,
++            ))
++            .unwrap();
++    }
++    assert_eq!(
++        bridge.drain_keyboard_commands().collect::<Vec<_>>(),
++        [
++            KeyboardCommand::Text("keyboard-ok".into()),
++            KeyboardCommand::Key {
++                key: "BackSpace".into(),
++                ctrl: false,
++                phase: KeyboardKeyPhase::Tap,
++            },
++            KeyboardCommand::Key {
++                key: "Return".into(),
++                ctrl: false,
++                phase: KeyboardKeyPhase::Tap,
++            },
++            KeyboardCommand::Key {
++                key: "Shift_L".into(),
++                ctrl: false,
++                phase: KeyboardKeyPhase::Pressed,
++            },
++            KeyboardCommand::Key {
++                key: "Shift_L".into(),
++                ctrl: false,
++                phase: KeyboardKeyPhase::Released,
++            },
++        ]
++    );
++    assert_eq!(bridge.drain_keyboard_commands().count(), 0);
++}
++
+ fn notification_command(
+     kind: fb::DesktopNotificationCommandKind,
+     notification_id: u32,
