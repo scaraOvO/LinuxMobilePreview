@@ -1,0 +1,206 @@
+From 8a686c01af3e7e9aa697a86f0cf43abf80c17280 Mon Sep 17 00:00:00 2001
+From: DenialDroid contributors <contributors@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 07:40:49 +0900
+Subject: [PATCH] Add bounded host-presented official Flutter startup preview
+
+---
+ compositor/src/bin/deniald.rs                |  11 +-
+ compositor/src/bin/deniald/host_presenter.rs |  16 +++
+ compositor/src/bin/deniald/host_session.rs   | 122 +++++++++++++++++++
+ 3 files changed, 148 insertions(+), 1 deletion(-)
+ create mode 100644 compositor/src/bin/deniald/host_session.rs
+
+diff --git a/compositor/src/bin/deniald.rs b/compositor/src/bin/deniald.rs
+index 6abeebe..d6852aa 100644
+--- a/compositor/src/bin/deniald.rs
++++ b/compositor/src/bin/deniald.rs
+@@ -45,6 +45,9 @@ mod host_present_transport;
+ #[cfg(feature = "host-presented")]
+ #[path = "deniald/host_presenter.rs"]
+ mod host_presenter;
++#[cfg(feature = "host-presented")]
++#[path = "deniald/host_session.rs"]
++mod host_session;
+ #[path = "deniald/flutter_scene_sync.rs"]
+ mod flutter_scene_sync;
+ #[path = "deniald/flutter_service_sync.rs"]
+@@ -473,7 +476,7 @@ fn main() {
+ fn denial_main() -> Result<(), Box<dyn Error>> {
+     install_legacy_denial_environment_aliases();
+     let options = Options::parse()?;
+-    if options.software_rendering {
++    if options.software_rendering && std::env::var_os("DENIALDROID_HOST_DISPLAY").is_none() {
+         // SAFETY: option parsing happens on the process's only thread, before
+         // libseat, Mesa, Flutter, or any Denial worker is initialized. Mesa
+         // reads these overrides while constructing the first GBM/EGL display.
+@@ -532,6 +535,12 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
+         );
+     }
+ 
++    if let Some(display) = std::env::var_os("DENIALDROID_HOST_DISPLAY") {
++        #[cfg(feature = "host-presented")]
++        return host_session::run(options, display);
++        #[cfg(not(feature = "host-presented"))]
++        return Err("DENIALDROID_HOST_DISPLAY requires host-presented feature".into());
++    }
+     if options.software_rendering {
+         info!(driver = "kms_swrast", "using Mesa software rendering");
+     }
+diff --git a/compositor/src/bin/deniald/host_presenter.rs b/compositor/src/bin/deniald/host_presenter.rs
+index 92e701e..98482bd 100644
+--- a/compositor/src/bin/deniald/host_presenter.rs
++++ b/compositor/src/bin/deniald/host_presenter.rs
+@@ -69,6 +69,22 @@ impl HostPresenter {
+     pub(crate) fn new(sink:Sink)->Self{
+         Self{sink,geometry:None,map:None,pending:None,flight:BTreeMap::new(),serial:0}
+     }
++    /// Negotiate the real host output before constructing an engine pool.
++    pub(crate) fn negotiate(&mut self, timeout: Duration) -> Result<Geometry, Box<dyn Error>> {
++        let start=std::time::Instant::now();
++        while start.elapsed()<timeout {
++            self.sink.dispatch(timeout.saturating_sub(start.elapsed()).min(Duration::from_millis(100)))?;
++            while let Some(event)=self.sink.event(){
++                match event {
++                    Event::Configured(geometry)=>self.geometry=Some(geometry),
++                    Event::Closed=>return Err("host closed before configure".into()),
++                    _=>return Err("host frame callback before first submission".into()),
++                }
++            }
++            if let Some(geometry)=self.geometry {return Ok(geometry)}
++        }
++        Err("host did not configure within timeout".into())
++    }
+     pub(crate) fn drained(&self)->bool{self.pending.is_none()&&self.flight.is_empty()}
+     /// Only after outstanding references are drained and the *real* Denial
+     /// frontend topology/targets reflect the new configure.
+diff --git a/compositor/src/bin/deniald/host_session.rs b/compositor/src/bin/deniald/host_session.rs
+new file mode 100644
+index 0000000..6f52078
+--- /dev/null
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -0,0 +1,122 @@
++//! Opt-in, bounded upstream Flutter Shell host-presentation startup.
++//! This is the first-frame bring-up path, not a complete nested session.
++//! No KMS device, libseat, GBM or dummy scanout is opened.
++use super::*;
++use crate::host_present_transport::Sink;
++use crate::flutter_launcher::FlutterPresentationTargets;
++use smithay::reexports::calloop::channel::{channel, Event as ChannelEvent};
++use crate::host_presenter::{HostPresentationEvent, HostPresenter, Submit};
++use denial_core::host_output::HostSurfaceGeometry;
++use denial_core::topology::PixelSize;
++
++pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Error>> {
++    let display=display.into_string().map_err(|_|"host display must be UTF-8")?;
++    if display.is_empty() || options.xwayland || !options.wayland || options.start_locked {
++        return Err("host first-frame preview requires --wayland --no-xwayland and unlocked startup".into())
++    }
++    let bundle=options.flutter_bundle.as_ref().ok_or("host preview requires the official --flutter-bundle")?;
++    if options.flutter_debug_bundle.is_some() || options.flutter_ui_workspace.is_some() {
++        return Err("host first-frame preview requires the packaged AOT shell".into());
++    }
++    let limit=options.runtime_limit();
++    // Fail closed rather than inadvertently offering an interactive session
++    // before input, resize and scene/service plumbing have been integrated.
++    let (duration, frames)=match limit {
++        RuntimeLimit::Frames(n)=>(Duration::from_secs(60),Some(n)),
++        RuntimeLimit::Duration(d)=>(d.min(Duration::from_secs(60)),None),
++        _=>return Err("host preview requires an explicit bounded --frames or --commit-seconds".into()),
++    };
++    let sink=Sink::open(Some(&display),1,720,1280)?;
++    let mut presenter=HostPresenter::new(sink);
++    let configured=presenter.negotiate(Duration::from_secs(10))?;
++    let scale_120=std::env::var("DENIALDROID_SCALE_120").ok().map(|v|v.parse::<u32>()).transpose()?.unwrap_or(120);
++    let refresh_millihz=std::env::var("DENIALDROID_REFRESH_MILLIHZ").ok().map(|v|v.parse::<u32>()).transpose()?.unwrap_or(60000);
++    let geometry=HostSurfaceGeometry {
++        surface_generation:configured.surface_generation,
++        size:PixelSize::new(configured.width,configured.height),
++        scale_120,
++        refresh_millihz,
++    };
++    info!(width=configured.width,height=configured.height,scale_120,refresh_millihz,"negotiated actual host geometry and nominal display refresh");
++    let mut event_loop=EventLoop::<RuntimeState>::try_new()?;
++    let mut settings=settings::SettingsManager::load()?;
++    if settings.keyboard().compiled_layout_names().is_err() {
++        settings.replace_invalid_keyboard_with_default();
++    }
++    let (frontend,host)=wayland_frontend::WaylandFrontend::new_host_presented(
++        &mut event_loop,geometry,wayland_frontend::FrontendConfig {
++            xwayland_enabled:false,
++            work_area:options.work_area.clone(),
++            scrolling_layout_axes:options.scrolling_layout_axes.clone(),
++            settings,
++            shortcuts:ShortcutManager::load()?,
++        },
++    )?;
++    let (atlas,_)=host.render_plan().ok_or("no host render plan")?;
++    let snapshot=host.snapshot();
++    let context=egl_context::create_host_render_context()?;
++    let (sender,source)=channel();
++    event_loop.handle().insert_source(source,|event,_,state:&mut RuntimeState| match event {
++        ChannelEvent::Msg(event)=>state.flutter_events.push(event),
++        ChannelEvent::Closed=>state.flutter_channel_closed=true,
++    })?;
++    let mut launcher=FlutterLauncher::new(
++        FlutterLaunchConfiguration {
++            bundle,offscreen_blit:false,debug_bundle:None,ui_workspace:None,
++        },
++        sender,Some(frontend.socket_name().to_os_string()),None,None,
++        options.work_area.clone(),false,
++    )?;
++    presenter.map_geometry(&host)?;
++    let mut runtime=launcher.start_with_presentation_targets(
++        &context,&snapshot,&atlas,None,|| FlutterPresentationTargets::for_host(&host),
++    )?;
++    let mut state=RuntimeState {
++        wayland:Some(frontend),
++        authentication:Some(runtime.authentication()),
++        clipboard:runtime.clipboard(),
++        flutter_input:flutter_runtime::InputQueue::new(atlas.pixel_size),
++        ..RuntimeState::default()
++    };
++    let result=(||->Result<(),Box<dyn Error>>{
++        runtime.set_outputs_visible(true)?;
++        let start=Instant::now();
++        let mut completed=0u64;
++        while start.elapsed()<duration {
++            event_loop.dispatch(Some(Duration::ZERO), &mut state)?;
++            if state.flutter_channel_closed {return Err("Flutter runtime channel closed".into())}
++            // These are actual Flutter task/vsync/render events. The runtime
++            // uses its timer clock (not a fabricated KMS page flip).
++            let mut events=std::mem::take(&mut state.flutter_events);
++            runtime.observe_frame_ready_events(&mut events);
++            runtime.process_events(events)?;
++            for event in presenter.dispatch(&runtime,&host,Duration::ZERO)? {
++                match event {
++                    HostPresentationEvent::Complete{current:true,..}=>{
++                        completed+=1;
++                        info!(completed,"official Flutter output acknowledged by host Wayland");
++                    },
++                    HostPresentationEvent::Complete{current:false,..}=>{},
++                    HostPresentationEvent::Geometry(next) if next==configured=>{},
++                    HostPresentationEvent::Geometry(_)=>return Err("host resized during first-frame preview; restart at new geometry".into()),
++                    HostPresentationEvent::Closed=>return Err("host display closed".into()),
++                }
++            }
++            if frames.is_some_and(|n|completed>=n){return Ok(())}
++            while matches!(presenter.submit_next(&mut runtime,&host)?,Submit::Submitted) {}
++            // Readiness comes from actual events; bound the initial polling
++            // interval without spinning or blocking the Flutter task runner.
++            let wait=runtime.next_dispatch_timeout(Instant::now()).min(Duration::from_millis(5));
++            event_loop.dispatch(Some(wait),&mut state)?;
++        }
++        if completed==0 {return Err("no genuine Flutter output was acknowledged before timeout".into())}
++        if frames.is_some_and(|n|completed<n){return Err(format!("only {completed} official Flutter outputs acknowledged").into())}
++        Ok(())
++    })();
++    let retire=presenter.shutdown(&runtime);
++    let stop=runtime.shutdown();
++    result?;
++    retire?;
++    stop?;
++    Ok(())
++}
+-- 
+2.56.1
+

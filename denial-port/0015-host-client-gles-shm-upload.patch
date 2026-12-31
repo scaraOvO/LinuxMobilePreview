@@ -1,0 +1,371 @@
+diff --git a/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs b/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
+index 754ab38..0d34321 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
+@@ -187,6 +187,11 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
+     /// Textures whose last client-buffer import failed and was logged. A
+     /// buffer that never imports is retried every frame; it is logged once.
+     failed_import_textures: Mutex<HashSet<i64>>,
++    // Fixed-size host-only diagnostics; no application content is logged.
++    host_texture_staged: Mutex<HashSet<i64>>,
++    host_texture_sampled: Mutex<HashSet<i64>>,
++    host_texture_missing: Mutex<HashSet<i64>>,
++    host_shm_uploaded: Mutex<HashSet<i64>>,
+     retired_external_bindings: Arc<RetiredExternalBindingQueue>,
+     retired_external_binding_scratch: Mutex<Vec<ExternalTextureBinding>>,
+     external_texture_lease_pool: Arc<ExternalTextureLeasePool>,
+@@ -1014,6 +1019,10 @@ impl FlutterGlHandler {
+             )),
+             shm_texture_cache: Mutex::new(RecencyCache::new(MAX_CACHED_SHM_BINDINGS)),
+             failed_import_textures: Mutex::new(HashSet::default()),
++            host_texture_staged: Mutex::new(HashSet::default()),
++            host_texture_sampled: Mutex::new(HashSet::default()),
++            host_texture_missing: Mutex::new(HashSet::default()),
++            host_shm_uploaded: Mutex::new(HashSet::default()),
+             retired_external_bindings: Arc::new(RetiredExternalBindingQueue::new()),
+             retired_external_binding_scratch: Mutex::new(Vec::new()),
+             external_texture_lease_pool: Arc::new(Mutex::new(Vec::with_capacity(
+@@ -1251,6 +1260,11 @@ impl FlutterGlHandler {
+             layer,
+         } in frames
+         {
++            if self.host_texture_log_first(&self.host_texture_staged, texture_id) {
++                let kind = match &source { ExternalTextureSource::Shm(_) => "shm", _ => "dmabuf" };
++                info!(texture_id, kind, hidden, expects_sample, placement = ?presentation,
++                    "Host client texture staged");
++            }
+             let slot = sources.entry(texture_id).or_default();
+             if cursor_on_plane {
+                 // The cursor plane consumes this stream independently. Stagecraft
+@@ -1698,6 +1712,14 @@ impl FlutterGlHandler {
+         drop((retired_dmabufs, retired_shm, retired_grade));
+     }
+ 
++    fn host_texture_log_first(&self, seen: &Mutex<HashSet<i64>>, texture_id: i64) -> bool {
++        if self.host_readback.is_none() {
++            return false;
++        }
++        let mut seen = lock(seen);
++        seen.len() < 48 && seen.insert(texture_id)
++    }
++
+     /// Records a failed client-buffer import. True when it is the first
+     /// failure since the texture last imported, so it is worth a warning.
+     pub(in crate::flutter_runtime) fn first_import_failure(&self, texture_id: i64) -> bool {
+diff --git a/compositor/src/bin/deniald/flutter_runtime/renderer/handler/open_gl.rs b/compositor/src/bin/deniald/flutter_runtime/renderer/handler/open_gl.rs
+index e2dd6c2..9443fbd 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/handler/open_gl.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/handler/open_gl.rs
+@@ -286,45 +286,64 @@ impl FlutterGlHandler {
+                             texture_id, "discarded stale GLES error before SHM upload"
+                         );
+                     }
+-                    // SHM snapshots are tightly packed RGBA8, so the default
+-                    // four-byte unpack alignment is valid for every row.
+-                    // SAFETY: Flutter invokes this callback with the render
+-                    // context current; `frame.pixels()` contains the complete
+-                    // validated width-by-height RGBA payload.
+-                    unsafe {
+-                        (gl.gen_textures)(1, &mut name);
+-                        (gl.bind_texture)(gl::TEXTURE_2D, name);
+-                        (gl.tex_parameter_i)(
+-                            gl::TEXTURE_2D,
+-                            gl::TEXTURE_MIN_FILTER,
+-                            gl::LINEAR as i32,
+-                        );
+-                        (gl.tex_parameter_i)(
+-                            gl::TEXTURE_2D,
+-                            gl::TEXTURE_MAG_FILTER,
+-                            gl::LINEAR as i32,
+-                        );
+-                        (gl.tex_parameter_i)(
+-                            gl::TEXTURE_2D,
+-                            gl::TEXTURE_WRAP_S,
+-                            gl::CLAMP_TO_EDGE as i32,
+-                        );
+-                        (gl.tex_parameter_i)(
+-                            gl::TEXTURE_2D,
+-                            gl::TEXTURE_WRAP_T,
+-                            gl::CLAMP_TO_EDGE as i32,
+-                        );
+-                        (gl.tex_image_2d)(
+-                            gl::TEXTURE_2D,
+-                            0,
+-                            gl::RGBA as i32,
+-                            width_i32,
+-                            height_i32,
+-                            0,
+-                            gl::RGBA,
+-                            gl::UNSIGNED_BYTE,
+-                            frame.pixels().as_ptr().cast(),
+-                        );
++                    if let Some((_, host)) = self.host_readback.as_ref() {
++                        let pixels = frame.pixels();
++                        match host.upload_client_rgba(gl, width_i32, height_i32, pixels) {
++                            Ok(uploaded) => {
++                                name = uploaded;
++                                if self.host_texture_log_first(&self.host_shm_uploaded, texture_id) {
++                                    let (samples, min_alpha, max_alpha) = sparse_alpha_range(pixels);
++                                    info!(texture_id, width, height, samples, min_alpha, max_alpha,
++                                        format = ?frame.format(), "Host SHM texture uploaded");
++                                }
++                            }
++                            Err(error) => {
++                                warn!(texture_id, error = format_args!("{error:#x}"),
++                                    "Host SHM texture upload rejected");
++                                return None;
++                            }
++                        }
++                    } else {
++                        // SHM snapshots are tightly packed RGBA8, so the default
++                        // four-byte unpack alignment is valid for every row.
++                        // SAFETY: Flutter invokes this callback with the render
++                        // context current; `frame.pixels()` contains the complete
++                        // validated width-by-height RGBA payload.
++                        unsafe {
++                            (gl.gen_textures)(1, &mut name);
++                            (gl.bind_texture)(gl::TEXTURE_2D, name);
++                            (gl.tex_parameter_i)(
++                                gl::TEXTURE_2D,
++                                gl::TEXTURE_MIN_FILTER,
++                                gl::LINEAR as i32,
++                            );
++                            (gl.tex_parameter_i)(
++                                gl::TEXTURE_2D,
++                                gl::TEXTURE_MAG_FILTER,
++                                gl::LINEAR as i32,
++                            );
++                            (gl.tex_parameter_i)(
++                                gl::TEXTURE_2D,
++                                gl::TEXTURE_WRAP_S,
++                                gl::CLAMP_TO_EDGE as i32,
++                            );
++                            (gl.tex_parameter_i)(
++                                gl::TEXTURE_2D,
++                                gl::TEXTURE_WRAP_T,
++                                gl::CLAMP_TO_EDGE as i32,
++                            );
++                            (gl.tex_image_2d)(
++                                gl::TEXTURE_2D,
++                                0,
++                                gl::RGBA as i32,
++                                width_i32,
++                                height_i32,
++                                0,
++                                gl::RGBA,
++                                gl::UNSIGNED_BYTE,
++                                frame.pixels().as_ptr().cast(),
++                            );
++                        }
+                     }
+                     let gl_error = self.take_gl_error();
+                     if name == 0 || gl_error.is_some() {
+@@ -1488,10 +1507,14 @@ impl OpenGlHandler for FlutterGlHandler {
+             if self.uses_native_window_texture(texture_id) {
+                 self.prepare_native_with_gl(texture_id)
+             } else {
+-                self.prepare_source_with_gl(texture_id, self.current_external_texture(texture_id)?)
++                self.current_external_texture(texture_id)
++                    .and_then(|source| self.prepare_source_with_gl(texture_id, source))
+             }
+         });
+         let Some(prepared) = prepared else {
++            if self.host_texture_log_first(&self.host_texture_missing, texture_id) {
++                warn!(texture_id, "Host client texture callback has no usable image");
++            }
+             return false;
+         };
+         if prepared.texture_id != texture_id {
+@@ -1503,6 +1526,11 @@ impl OpenGlHandler for FlutterGlHandler {
+             return false;
+         }
+         let prepared = self.grade_external_texture(prepared);
++        if self.host_texture_log_first(&self.host_texture_sampled, texture_id) {
++            info!(texture_id, width = prepared.width, height = prepared.height,
++                external = prepared.external, revision = prepared.source_generation,
++                "Host client texture handed to Flutter");
++        }
+         let lease =
+             self.lease_external_texture(texture_id, prepared.source_generation, prepared.resource);
+         *texture = sys::FlutterOpenGLTexture {
+@@ -1808,3 +1836,29 @@ fn create_ycbcr_image(
+         Ok(image)
+     }
+ }
++
++/// At most 64 samples, spread across the actual converted RGBA bytes.
++fn sparse_alpha_range(pixels: &[u8]) -> (usize, u8, u8) {
++    let count = pixels.len() / 4;
++    let samples = count.min(64);
++    if samples == 0 { return (0, 0, 0); }
++    let (mut min, mut max) = (255, 0);
++    for i in 0..samples {
++        let index = i * count / samples;
++        let alpha = pixels[index * 4 + 3];
++        min = min.min(alpha);
++        max = max.max(alpha);
++    }
++    (samples, min, max)
++}
++
++#[cfg(test)]
++mod host_alpha_tests {
++    use super::sparse_alpha_range;
++    #[test]
++    fn reports_alpha_only_and_bounds_sample_count() {
++        assert_eq!(sparse_alpha_range(&[]), (0, 0, 0));
++        assert_eq!(sparse_alpha_range(&[4, 5, 6, 255, 7, 8, 9, 0]), (2, 0, 255));
++        assert_eq!(sparse_alpha_range(&vec![255; 4000]), (64, 255, 255));
++    }
++}
+diff --git a/compositor/src/bin/deniald/flutter_runtime/renderer/host_gles.rs b/compositor/src/bin/deniald/flutter_runtime/renderer/host_gles.rs
+index 33f5e25..bc88f89 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/host_gles.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/host_gles.rs
+@@ -128,6 +128,85 @@ impl HostReadbackApi {
+         })
+     }
+ 
++    /// Upload a tightly packed client-memory RGBA8 snapshot. Flutter shares
++    /// this GLES context and may leave a PBO or non-default pixel unpack state
++    /// bound. Treating the pointer as a PBO offset or honoring an old row
++    /// length corrupts the texture (and can over-read the snapshot).
++    pub(super) fn upload_client_rgba(
++        &self,
++        gl: GlApi,
++        width: i32,
++        height: i32,
++        rgba: &[u8],
++    ) -> Result<u32, u32> {
++        if width <= 0 || height <= 0 ||
++            (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4))
++                != Some(rgba.len())
++        {
++            return Err(gl::INVALID_VALUE);
++        }
++        let unpack = [
++            (gl::UNPACK_ALIGNMENT, 1),
++            (gl::UNPACK_ROW_LENGTH, 0),
++            (gl::UNPACK_SKIP_ROWS, 0),
++            (gl::UNPACK_SKIP_PIXELS, 0),
++        ];
++        let mut previous = [0; 4];
++        let mut unpack_buffer = 0;
++        let mut texture_binding = 0;
++        let mut name = 0;
++        // SAFETY: the caller holds the current raster context; rgba is exactly
++        // width*height*4 bytes. Do not upload unless all unpack state is valid.
++        let error = unsafe {
++            (gl.get_integer_v)(gl::PIXEL_UNPACK_BUFFER_BINDING, &mut unpack_buffer);
++            (gl.get_integer_v)(gl::TEXTURE_BINDING_2D, &mut texture_binding);
++            for (index, (key, _)) in unpack.iter().enumerate() {
++                (gl.get_integer_v)(*key, &mut previous[index]);
++            }
++            let state_error = (gl.get_error)();
++            if state_error != gl::NO_ERROR {
++                return Err(state_error);
++            }
++            (self.bind_buffer)(gl::PIXEL_UNPACK_BUFFER, 0);
++            for (key, value) in unpack {
++                (self.pixel_store_i)(key, value);
++            }
++            let setup_error = (gl.get_error)();
++            let result = if setup_error == gl::NO_ERROR {
++                (gl.gen_textures)(1, &mut name);
++                (gl.bind_texture)(gl::TEXTURE_2D, name);
++                for (key, value) in [
++                    (gl::TEXTURE_MIN_FILTER, gl::LINEAR),
++                    (gl::TEXTURE_MAG_FILTER, gl::LINEAR),
++                    (gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE),
++                    (gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE),
++                ] {
++                    (gl.tex_parameter_i)(gl::TEXTURE_2D, key, value as i32);
++                }
++                (gl.tex_image_2d)(gl::TEXTURE_2D, 0, gl::RGBA8 as i32,
++                    width, height, 0, gl::RGBA, gl::UNSIGNED_BYTE, rgba.as_ptr().cast());
++                (gl.get_error)()
++            } else {
++                setup_error
++            };
++            (gl.bind_texture)(gl::TEXTURE_2D, texture_binding as u32);
++            for (index, (key, _)) in unpack.iter().enumerate() {
++                (self.pixel_store_i)(*key, previous[index]);
++            }
++            (self.bind_buffer)(gl::PIXEL_UNPACK_BUFFER, unpack_buffer as u32);
++            let restore_error = (gl.get_error)();
++            if result == gl::NO_ERROR { restore_error } else { result }
++        };
++        if error != gl::NO_ERROR || name == 0 {
++            if name != 0 {
++                // SAFETY: this context owns the newly generated name.
++                unsafe { (gl.delete_textures)(1, &name); }
++            }
++            return Err(if error == gl::NO_ERROR { gl::OUT_OF_MEMORY } else { error });
++        }
++        Ok(name)
++    }
++
+     /// Copy the completed real backing FBO to an owned CPU frame. glReadPixels
+     /// synchronizes writes before return; no DRM/native-fence is fabricated.
+     /// Keep read framebuffer and pixel pack state intact for Flutter's reuse.
+@@ -226,6 +305,60 @@ impl HostReadbackApi {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    #[ignore = "requires a real surfaceless EGL/GLES3 implementation"]
++    fn host_client_rgba_upload_with_dirty_unpack_state() {
++        let context = egl_context::create_host_render_context().unwrap();
++        unsafe { context.make_current().unwrap(); }
++        let gl = GlApi::load().unwrap();
++        let api = HostReadbackApi::load().unwrap();
++        let pixels = [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 0, 0, 0, 0];
++        let mut pbo = 0;
++        let mut old_texture = 0;
++        let mut fb = 0;
++        // SAFETY: test owns the current real GLES3 context exclusively.
++        unsafe {
++            let generate: unsafe extern "system" fn(i32, *mut u32) =
++                mem::transmute(get_proc_address("glGenBuffers"));
++            let delete: unsafe extern "system" fn(i32, *const u32) =
++                mem::transmute(get_proc_address("glDeleteBuffers"));
++            generate(1, &mut pbo);
++            (api.bind_buffer)(gl::PIXEL_UNPACK_BUFFER, pbo);
++            (api.pixel_store_i)(gl::UNPACK_ALIGNMENT, 8);
++            (api.pixel_store_i)(gl::UNPACK_ROW_LENGTH, 9);
++            (api.pixel_store_i)(gl::UNPACK_SKIP_ROWS, 2);
++            (api.pixel_store_i)(gl::UNPACK_SKIP_PIXELS, 1);
++            (gl.gen_textures)(1, &mut old_texture);
++            (gl.bind_texture)(gl::TEXTURE_2D, old_texture);
++            let tex = api.upload_client_rgba(gl, 2, 2, &pixels).unwrap();
++            for (key, expected) in [
++                (gl::PIXEL_UNPACK_BUFFER_BINDING, pbo as i32),
++                (gl::UNPACK_ALIGNMENT, 8), (gl::UNPACK_ROW_LENGTH, 9),
++                (gl::UNPACK_SKIP_ROWS, 2), (gl::UNPACK_SKIP_PIXELS, 1),
++                (gl::TEXTURE_BINDING_2D, old_texture as i32),
++            ] {
++                let mut actual = 0;
++                (gl.get_integer_v)(key, &mut actual);
++                assert_eq!(actual, expected);
++            }
++            (gl.gen_framebuffers)(1, &mut fb);
++            (gl.bind_framebuffer)(gl::FRAMEBUFFER, fb);
++            (gl.framebuffer_texture_2d)(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0,
++                gl::TEXTURE_2D, tex, 0);
++            assert_eq!((gl.check_framebuffer_status)(gl::FRAMEBUFFER), gl::FRAMEBUFFER_COMPLETE);
++            let mut actual = [0u8; 16];
++            (api.read_pixels)(0, 0, 2, 2, gl::RGBA, gl::UNSIGNED_BYTE, actual.as_mut_ptr().cast());
++            assert_eq!((gl.get_error)(), gl::NO_ERROR);
++            assert_eq!(actual, pixels);
++            assert!(api.upload_client_rgba(gl, 2, 2, &pixels[..4]).is_err());
++            (gl.delete_framebuffers)(1, &fb);
++            (gl.delete_textures)(1, &tex);
++            (gl.delete_textures)(1, &old_texture);
++            delete(1, &pbo);
++        }
++        context.unbind().unwrap();
++    }
++
+     /// This requests real Mesa surfaceless GLES, no GPU/DRM path or fake GL.
+     /// Run explicitly because ordinary CI need not have an EGL driver.
+     #[test]

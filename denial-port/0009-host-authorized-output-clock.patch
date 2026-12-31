@@ -1,0 +1,185 @@
+diff --git a/compositor/src/bin/deniald/flutter_runtime/engine_session.rs b/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
+index 9f8f2338..7061093a 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
+@@ -4,24 +4,46 @@ use std::ffi::OsStr;
+ 
+ use super::*;
+ 
++/// Nominal host timer, never an assertion that hardware page-flipped.
+ pub(super) struct HostTimedVsyncClock {
+     next_tick: Instant,
+-    requested_at: Option<Instant>,
++    sequence: u64,
+ }
+ impl HostTimedVsyncClock {
+-    fn new(now: Instant) -> Self { Self { next_tick: now, requested_at: None } }
+-    fn record_request(&mut self, now: Instant, interval: Duration) {
++    fn new(now: Instant) -> Self { Self { next_tick: now, sequence: 0 } }
++
++    fn next_request(
++        &mut self,
++        now: Instant,
++        interval: Duration,
++        output: OutputId,
++        requested: bool,
++        target_available: bool,
++    ) -> Result<Option<OutputFrameRequest>, &'static str> {
++        if !requested || !target_available || now < self.next_tick {
++            return Ok(None);
++        }
++        self.sequence = self.sequence.checked_add(1).ok_or("host frame serial exhausted")?;
+         self.next_tick = now + interval;
+-        self.requested_at = Some(now);
+-    }
+-    fn request_expired(&self, now: Instant, interval: Duration) -> bool {
+-        self.requested_at.is_some_and(|start| {
+-            now.saturating_duration_since(start) >= interval.saturating_mul(3).max(Duration::from_millis(100))
+-        })
++        Ok(Some(OutputFrameRequest {
++            tick: crate::frame_scheduler::FrameTick {
++                output,
++                sequence: self.sequence,
++                nominal_interval: interval,
++                effective_interval: interval,
++                interval,
++                render_deadline: now,
++                presentation_target: now + interval,
++            },
++            dirty_serial: self.sequence,
++            lock_frame_token: 0,
++            fingerprint_epoch: 0,
++            cursor: Default::default(),
++            must_present: true,
++        }))
+     }
+ }
+ 
+-
+ #[cfg(test)]
+ #[path = "engine_session/tests.rs"]
+ mod tests;
+@@ -738,29 +760,30 @@ impl FlutterRuntime {
+         self.host_timed_vsync = Some(HostTimedVsyncClock::new(Instant::now()));
+     }
+ 
+-    pub(crate) fn dispatch_host_timed_vsync(&mut self, now: Instant) -> Result<(), Box<dyn Error>> {
+-        let Some(clock) = self.host_timed_vsync.as_mut() else { return Ok(()) };
+-        if clock.request_expired(now, self.frame_interval) {
+-            // An engine frame may contain no actual raster task. Only retire
+-            // the Requested state, never Rasterizing or Preparing.
+-            self.handler.expire_requested_frame();
+-            clock.requested_at = None;
+-        }
+-        if now < clock.next_tick { return Ok(()) }
+-        let Some(baton) = self.handler.peek_pending_vsync() else { return Ok(()) };
+-        if !self.handler.try_request_frame() { return Ok(()) }
+-        self.collect_external_texture_updates();
+-        if let Err(error) = self.publish_external_texture_transaction() {
+-            self.handler.expire_requested_frame();
+-            return Err(error);
+-        }
+-        if let Err(error) = self.host().engine().on_vsync_after(baton, self.frame_interval) {
+-            self.handler.expire_requested_frame();
+-            return Err(error.into());
+-        }
+-        self.handler.complete_vsync(baton);
++    pub(crate) fn dispatch_host_timed_vsync(
++        &mut self,
++        now: Instant,
++        output: OutputId,
++    ) -> Result<(), Box<dyn Error>> {
++        if self.host_timed_vsync.is_none() { return Ok(()) }
++        // The engine's AwaitVSync baton alone is insufficient: the real
++        // upstream broker rejects backing stores without an OutputFrameRequest
++        // authorization. Reuse its output transaction and completion callbacks,
++        // driven by the host timer and actual available targets, not KMS.
++        let (requested, available) = self.with_frame_readiness(|pending, available| {
++            (pending.flutter_requested, available(output))
++        });
+         let clock = self.host_timed_vsync.as_mut().expect("host clock enabled");
+-        clock.record_request(now, self.frame_interval);
++        let Some(mut request) = clock.next_request(now, self.frame_interval, output, requested, available)? else {
++            return Ok(())
++        };
++        let sequence = request.tick.sequence;
++        let result = self.render_authorized_outputs(
++            std::slice::from_mut(&mut request), std::iter::empty::<i64>(), Some(output),
++        )?;
++        if sequence <= 3 || sequence % 120 == 0 {
++            info!(sequence, ?result, "host timer dispatched genuine Flutter output authorization");
++        }
+         Ok(())
+     }
+ 
+diff --git a/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs b/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
+index 89948b85..4aefe7a7 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
+@@ -180,13 +180,20 @@ fn host_prepared_pool_rejects_new_surface_generation() {
+ }
+ 
+ #[test]
+-fn host_timer_paces_and_expires_reservation_only_after_grace() {
++fn host_timer_issues_real_authorization_only_for_available_pending_target() {
+     let t = Instant::now();
+     let interval = Duration::from_millis(16);
++    let output = OutputId(7);
+     let mut clock = HostTimedVsyncClock::new(t);
+-    assert!(!clock.request_expired(t, interval));
+-    clock.record_request(t, interval);
+-    assert_eq!(clock.next_tick, t + interval);
+-    assert!(!clock.request_expired(t + Duration::from_millis(99), interval));
+-    assert!(clock.request_expired(t + Duration::from_millis(100), interval));
++    assert!(clock.next_request(t, interval, output, false, true).unwrap().is_none());
++    assert!(clock.next_request(t, interval, output, true, false).unwrap().is_none());
++    let frame = clock.next_request(t, interval, output, true, true).unwrap().unwrap();
++    assert_eq!(frame.tick.output, output);
++    assert_eq!(frame.tick.sequence, 1);
++    assert_eq!(frame.dirty_serial, 1);
++    assert_eq!(frame.tick.presentation_target, t+interval);
++    assert!(frame.must_present);
++    assert!(clock.next_request(t, interval, output, true, true).unwrap().is_none());
++    let next = clock.next_request(t+interval, interval, output, true, true).unwrap().unwrap();
++    assert_eq!(next.dirty_serial, 2);
+ }
+diff --git a/compositor/src/bin/deniald/flutter_runtime/output_runtime.rs b/compositor/src/bin/deniald/flutter_runtime/output_runtime.rs
+index 2cd258c9..c9beeb03 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/output_runtime.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/output_runtime.rs
+@@ -462,8 +462,8 @@ impl FlutterRuntime {
+         texture_ids: impl IntoIterator<Item = i64>,
+         flutter_output: Option<OutputId>,
+     ) -> Result<FrameAction, Box<dyn Error>> {
+-        if !self.kms_frame_clock_enabled {
+-            return Err("the KMS Flutter frame clock is not enabled".into());
++        if !self.kms_frame_clock_enabled && self.host_timed_vsync.is_none() {
++            return Err("no authorized Flutter output clock enabled".into());
+         }
+         if requests.is_empty() {
+             return Ok(FrameAction::Skip);
+diff --git a/compositor/src/bin/deniald/host_session.rs b/compositor/src/bin/deniald/host_session.rs
+index 31392ce0..4884c260 100644
+--- a/compositor/src/bin/deniald/host_session.rs
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -52,7 +52,8 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+             shortcuts:ShortcutManager::load()?,
+         },
+     )?;
+-    let (atlas,_)=host.render_plan().ok_or("no host render plan")?;
++    let (atlas,plan)=host.render_plan().ok_or("no host render plan")?;
++    let output=plan.output_id;
+     let snapshot=host.snapshot();
+     let context=egl_context::create_host_render_context()?;
+     let (sender,source)=channel();
+@@ -115,7 +116,9 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+             runtime.process_input_batch(&mut state.flutter_input)?;
+             if frames.is_some_and(|n|completed>=n){return Ok(())}
+             while matches!(presenter.submit_next(&mut runtime,&host)?,Submit::Submitted) {}
+-            runtime.dispatch_host_timed_vsync(Instant::now())?;
++            runtime.take_noop_renders(|_,_|{});
++            runtime.dispatch_host_timed_vsync(Instant::now(),output)?;
++            state.frontend_mut().display_handle.flush_clients()?;
+             // Readiness comes from actual events; bound the initial polling
+             // interval without spinning or blocking the Flutter task runner.
+             let wait=runtime.next_dispatch_timeout(Instant::now()).min(Duration::from_millis(5));

@@ -19,6 +19,26 @@
 - Android 14 设备已实际执行 Debian apt-get，但原 HTTP 索引报告过期。
   0.3.0-dev1 改官方 HTTPS、系统 CA、清理旧 InRelease 与备用官方镜像，
   未关闭签名、TLS 或过期验证。真机修复结果仍需用户反馈。
-- 阶段 3 的上游 Denial 补丁仅编译检查；HostPresented 运行路径和
-  Flutter Shell 未接入。官方 ARM64 引擎 ICU manifest checksum discrepancy
-  已从同版本官方签名包找到确切匹配 ICU 数据；候选组合仍未经运行验证、不自动启用。
+- 阶段 3 的上游 Denial 补丁已完整 GNU ARM64 交叉链接，HostPresented 首帧
+  启动路径已接入 APK。官方 Shell 实际启动尚未验证；云端真实 Unix socket
+  bind 测试返回 EPERM。输入、旋转、窗口管理和动态 lifecycle 未接入。官方 ARM64 引擎 ICU manifest checksum discrepancy
+  已从同版本官方签名包找到确切匹配 ICU 数据；候选组合仍未经运行验证；只有选择安装官方 Shell 预览并完成固定哈希核验才会使用。
+- 触控路线已进入源码实验，真实 host Wayland C/Rust 协议测试与上游完整
+  编译检查通过；prebuilt 为 Dev3 不含新触控。官方 Shell/应用窗口/IME
+  真机交互尚未验证。
+
+- Dev3 真机启动官方 Shell 曾在 Flutter timed-vsync producer busy 时退出；Dev4 已实现定时背压与 CAS 超时退役规则，交叉构建/专项单测通过，真机修复结果待测。
+- Dev4 并行安装使用独立私有目录；旧 APK 的 Debian 环境不会被自动迁移。
+
+### Dev8 GPU 实验
+- EGL/GLES 是宿主呈现加速，不是来宾合成加速；真实设备需确认实际 renderer。
+- 来宾现有 Mesa 可能不包含 KGSL Turnip，Zink 探测失败时继续软件路径；专用 ICD 尚未捆绑。
+- Settings 外部窗口触摸仍待路由；Kitty 闪退仍需查看完整客户端退出日志。Dev7 用户已报告上述现象。
+
+### Dev9 真实设备验收
+- KGSL 设备可能被 SELinux/Android 内核限制；即使真实 ICD 编译通过，也必须由实际 Vulkan/EGL 像素回读及 Denial renderer 日志确认。若失败自动软件回退，不能凭 Android Adreno 呈现声称来宾 GPU 成功。
+- 外部客户端输入已接入真实 Wayland 触控，尚未实机确认 Settings 点击；系统服务设置（网络、电池等）仍需真实 Android 桥接。Kitty 增补实际依赖，后续可能有 WSI 或协议兼容问题。
+- D-Bus daemon 启动和认证可能受 PRoot 内核 UID 与访客虚拟 UID 影响；日志仅在实际 ListNames 成功后宣布验证，失败继续原流程。
+
+- Dev14 真机 GPU 窗口色块仍未通过。Dev15 使用独立 Zink SHM texture readback；即便探测通过也须验证具体应用窗口，不声称 Vulkan 窗口或零拷贝成功。
+- SAF 文件交换仅支持普通文件，不自动双向镜像、不递归共享目录；真机上的 PRoot 挂载点与 Android provider 仍需验证。

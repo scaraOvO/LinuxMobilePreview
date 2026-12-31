@@ -1,7 +1,7 @@
 # 第三方版权与许可证
 
 本项目代码 GPL-3.0-only。各独立组件保留上游版权/许可，不重新授权。
-DenialDroid 是非官方项目，不声称与上游官方有关联。
+LinuxMobilePreview 是非官方项目，不声称与上游官方有关联。
 
 - Termux App e61a5bec9cb0a4b69476c35d08381a3ab94c6c4d：
   GPLv3，terminal-emulator/terminal-view 含 Jack Palevich Terminal Emulator
@@ -39,3 +39,17 @@ DenialDroid 是非官方项目，不声称与上游官方有关联。
 - 官方 Denial ARM64 包及 Flutter fork/Skia/depot_tools 的固定版本核验信息
   位于 denial-port/toolchain；APK/仓库不重新分发官方 engine 和 Dart AOT。
   官方发行签名已验证，但 ARM64 ICU 清单不一致，严格工具拒绝原组合自动激活。另已验证官方签名同版本 x64 包中严格匹配的架构无关 ICU 数据，可显式生成独立候选副本。不重新分发官方包或 ICU 数据。
+
+- 上游 Denial GPL-3.0-or-later 对应源码：固定 revision
+  https://github.com/denialwm/denial/tree/66938f648fd7c24134a5d5785a2374ff64d99d9f ，
+  以及本仓库依次应用的 denial-port/0001–0007 补丁、上游锁定 Cargo.lock、
+  build-host-session.sh 与 presentation 构建脚本。随可执行文件提供对应源码和构建说明。
+- Denial™ and the Denial logo are trademarks of Doctor Logix. 上游商标政策原文见
+  third_party/licenses/DENIAL-TRADEMARKS.md；本非官方项目使用独立名称 LinuxMobilePreview，不把 Denial 标志作为项目自身品牌。官方 AOT 包仍按上游许可、
+  由用户下载安装，不把 Denial 标志作为 Android 宿主自己的标志或宣传官方背书。
+
+## Mesa 26.1.0 Turnip / Zink (Dev9)
+Upstream unmodified source: https://archive.mesa3d.org/mesa-26.1.0.tar.xz
+SHA256 from official release notes:
+`a5095e6dc2986c78f0cef4c5555dc803e93b6bfe5670e991f9e8bd49395bae19`.
+Core Mesa is MIT; individual components have their own licenses. All upstream license texts and license document are preserved under `third_party/mesa-26.1.0`. Runtime bundle contains corresponding license files. The upstream release archive plus our cross-compile recipe reproduces this independently compiled ARM64 GNU/Linux driver, no Android vendor binary or proprietary firmware is redistributed.

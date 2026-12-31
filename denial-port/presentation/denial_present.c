@@ -17,6 +17,7 @@
 #include <stdio.h>
 
 #define SLOT_COUNT 2
+#define TOUCH_COUNT 32
 #define MAX_SIZE 4096
 #define MAX_SLOT_BYTES ((size_t)MAX_SIZE*MAX_SIZE*4)
 struct dwp_slot {
@@ -28,6 +29,12 @@ struct dwp_slot {
     bool busy;
     dwp_frame_id id;
 };
+struct dwp_contact {
+    bool used;
+    int32_t host_id;
+    uint32_t time_ms;
+    double x,y;
+};
 struct dwp_sink {
     struct wl_display *display;
     struct wl_registry *registry;
@@ -38,7 +45,12 @@ struct dwp_sink {
     struct xdg_surface *xdg;
     struct xdg_toplevel *top;
     struct wl_callback *sync,*frame;
-    uint32_t comp_name,shm_name,wm_name;
+    uint32_t comp_name,shm_name,wm_name,seat_name,seat_version;
+    struct wl_seat *seat;
+    struct wl_touch *touch;
+    dwp_touch_cb touch_cb;
+    void *touch_ctx;
+    struct dwp_contact contacts[TOUCH_COUNT];
     bool globals_ready,configured,closed,frame_allowed,has_xrgb;
     int width,height,pending_width,pending_height;
     uint64_t generation,epoch,last_serial;
@@ -52,8 +64,82 @@ static int64_t nowms(void){
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return 0;
     return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
 }
+static void emit_touch(dwp_sink*s,int index,uint32_t kind){
+    struct dwp_contact *c=&s->contacts[index];
+    if(s->touch_cb)s->touch_cb(s->touch_ctx,(dwp_touch_event){
+        s->generation,s->epoch,kind,index,c->host_id,c->time_ms,c->x,c->y
+    });
+}
+static void cancel_touch(dwp_sink*s){
+    for(int i=0;i<TOUCH_COUNT;i++)if(s->contacts[i].used){
+        emit_touch(s,i,DWP_TOUCH_CANCEL);
+        s->contacts[i].used=false;
+    }
+}
+static int touch_index(dwp_sink*s,int32_t id){
+    for(int i=0;i<TOUCH_COUNT;i++)if(s->contacts[i].used&&s->contacts[i].host_id==id)return i;
+    return -1;
+}
+static void touch_down(void*data,struct wl_touch*t,uint32_t serial,uint32_t time,struct wl_surface*surface,int32_t id,wl_fixed_t x,wl_fixed_t y){
+    (void)t;(void)serial;dwp_sink*s=data;
+    if(s->closed||!s->configured||surface!=s->surface||touch_index(s,id)>=0)return;
+    for(int i=0;i<TOUCH_COUNT;i++)if(!s->contacts[i].used){
+        s->contacts[i]=(struct dwp_contact){true,id,time,wl_fixed_to_double(x),wl_fixed_to_double(y)};
+        emit_touch(s,i,DWP_TOUCH_DOWN);return;
+    }
+}
+static void touch_up(void*data,struct wl_touch*t,uint32_t serial,uint32_t time,int32_t id){
+    (void)t;(void)serial;dwp_sink*s=data;int i=touch_index(s,id);if(i<0)return;
+    s->contacts[i].time_ms=time;emit_touch(s,i,DWP_TOUCH_UP);s->contacts[i].used=false;
+}
+static void touch_motion(void*data,struct wl_touch*t,uint32_t time,int32_t id,wl_fixed_t x,wl_fixed_t y){
+    (void)t;dwp_sink*s=data;int i=touch_index(s,id);if(i<0)return;
+    s->contacts[i].time_ms=time;s->contacts[i].x=wl_fixed_to_double(x);s->contacts[i].y=wl_fixed_to_double(y);
+    emit_touch(s,i,DWP_TOUCH_MOTION);
+}
+static void touch_frame(void*data,struct wl_touch*t){(void)data;(void)t;}
+static void touch_cancel(void*data,struct wl_touch*t){(void)t;cancel_touch(data);}
+static const struct wl_touch_listener touch_l={.down=touch_down,.up=touch_up,.motion=touch_motion,.frame=touch_frame,.cancel=touch_cancel};
+static void release_touch(dwp_sink*s,bool notify){
+    if(notify)cancel_touch(s);
+    if(s->touch){
+        if(wl_touch_get_version(s->touch)>=WL_TOUCH_RELEASE_SINCE_VERSION)wl_touch_release(s->touch);
+        else wl_touch_destroy(s->touch);
+        s->touch=NULL;
+    }
+}
+static void release_seat(dwp_sink*s,bool notify){
+    release_touch(s,notify);
+    if(s->seat){
+        if(wl_seat_get_version(s->seat)>=WL_SEAT_RELEASE_SINCE_VERSION)wl_seat_release(s->seat);
+        else wl_seat_destroy(s->seat);
+        s->seat=NULL;
+    }
+}
+static void seat_caps(void*data,struct wl_seat*seat,uint32_t caps){
+    dwp_sink*s=data;
+    if(!s->touch_cb||!(caps&WL_SEAT_CAPABILITY_TOUCH)){release_touch(s,true);return;}
+    if(!s->touch){
+        s->touch=wl_seat_get_touch(seat);
+        if(s->touch)wl_touch_add_listener(s->touch,&touch_l,s);
+    }
+}
+static void seat_label(void*data,struct wl_seat*seat,const char*label){(void)data;(void)seat;(void)label;}
+static const struct wl_seat_listener seat_l={.capabilities=seat_caps,.name=seat_label};
+static void bind_seat(dwp_sink*s){
+    if(!s->touch_cb||s->seat||!s->seat_name)return;
+    // wl_touch shape/orientation start at v6. Bind v5 at most because those
+    // extra coordinates are not supported by this first touch bridge.
+    s->seat=wl_registry_bind(s->registry,s->seat_name,&wl_seat_interface,s->seat_version<5?s->seat_version:5);
+    if(s->seat)wl_seat_add_listener(s->seat,&seat_l,s);
+}
+int dwp_enable_touch(dwp_sink*s,dwp_touch_cb cb,void*ctx){
+    if(!s||!cb||s->closed||s->touch_cb){errno=EINVAL;return -1;}
+    s->touch_cb=cb;s->touch_ctx=ctx;bind_seat(s);return 0;
+}
 static void signal_close(dwp_sink*s){
     if(s->closed)return;
+    cancel_touch(s);
     s->closed=true;
     if(s->cb.closed)s->cb.closed(s->ctx);
 }
@@ -73,11 +159,14 @@ static void global(void *data,struct wl_registry*r,uint32_t name,const char *int
     }else if(!strcmp(interface,xdg_wm_base_interface.name)&&!s->wm){
         s->wm_name=name;s->wm=wl_registry_bind(r,name,&xdg_wm_base_interface,1);
         if(s->wm)xdg_wm_base_add_listener(s->wm,&wm_l,s);
+    }else if(!strcmp(interface,wl_seat_interface.name)&&!s->seat_name&&version){
+        s->seat_name=name;s->seat_version=version;bind_seat(s);
     }
 }
 static void global_remove(void*data,struct wl_registry*r,uint32_t name){
     (void)r;dwp_sink*s=data;
     if(name==s->comp_name||name==s->shm_name||name==s->wm_name)signal_close(s);
+    if(name==s->seat_name){release_seat(s,true);s->seat_name=0;s->seat_version=0;}
 }
 static const struct wl_registry_listener reg_l={.global=global,.global_remove=global_remove};
 static void sync_done(void*data,struct wl_callback*cb,uint32_t serial){
@@ -98,6 +187,7 @@ static void surface_configure(void*data,struct xdg_surface*xdg,uint32_t serial){
     bool changed=!s->configured||w!=s->width||h!=s->height;
     s->width=w;s->height=h;s->configured=true;
     if(changed){
+        cancel_touch(s);
         s->epoch++;
         if(s->cb.geometry)s->cb.geometry(s->ctx,s->generation,s->epoch,w,h);
     }
@@ -253,6 +343,7 @@ void dwp_close(dwp_sink*s){
     if(s->frame)wl_callback_destroy(s->frame);
     if(s->sync)wl_callback_destroy(s->sync);
     for(int i=0;i<SLOT_COUNT;i++)free_slot(&s->slots[i]);
+    release_seat(s,false);
     if(s->top)xdg_toplevel_destroy(s->top);
     if(s->xdg)xdg_surface_destroy(s->xdg);
     if(s->surface)wl_surface_destroy(s->surface);

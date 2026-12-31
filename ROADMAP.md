@@ -1,26 +1,39 @@
 # 开发路线图
 
-每一阶段独立 Prerelease，并标明测试级别、校验和、平台限制。不给尚未运行的功能标绿。
+各阶段计划公开 prerelease，附校验和、源码与实测级别；独立项目名称/上游商标政策仍待处理。
 
-| 阶段 | 目标 | 验收与状态 |
+| 阶段 | 目标 | 验收与现状 |
 | --- | --- | --- |
-| 0 | 可行性及源代码 | 已完成六个参考项目源码/文档审阅，固定版本，ARCHITECTURE.md 与 DENIAL-PORT.md。确认 KMS 与 Flutter fork 移植断点。 |
-| 1 | Debian Linux MVP | ARM64 PRoot / 外部 loader / 真 PTY，Kotlin app，固定 Debian RootFS，安装/配置/日志/自检。主机测试及 APK 编译为本次交付目标；真实 Android 执行待设备验证。 |
-| 2 | 图形 MVP | 引入真正 Wayland server 和 Android ANativeWindow CPU SHM backend；至少运行一个真实 Linux Wayland 客户端，触摸/输入法桥。真实 Wayland SHM 核心和 Surface JNI 已开发，主机协议测试；Android 实机、完整 IME/多窗口待验证。 |
-| 3 | 真 Denial Mobile | 拆分上游 DRM/KMS、libseat 与 renderer、Flutter fork Stagecraft AOT/engine；真实 Mobile Shell、窗口管理、Kitty、Settings。已完成四个正版上游 frontend/output/FBO/HostPresenter 补丁及完整 Cargo checks；Mesa 实际 RGBA 读回、真实 GNU ARM64 Rust/Wayland sink/Buffer 回调测试通过。实际 HostPresented 启动事件循环和 Shell 待接入，不是阶段完成。 |
-| 4 | 加速与性能 | EGL/Vulkan、Turnip 或 vendor GPU、Zink/host renderer 评估，实测 fallback；内存/启动/刷新率/温度/功耗。未实现。 |
-| 5 | 深度集成 | AAudio、双向剪贴板桥、SAF 共享目录、通知、电池亮度、原生应用 launcher、外屏/默认桌面及环境备份。未实现。 |
+| 0 | 可行性与源码研究 | 已完成参考源码和文档审阅，固定版本，ARCHITECTURE.md 与 DENIAL-PORT.md。 |
+| 1 | Debian Linux MVP | ARM64 PRoot、真 PTY、固定官方 Debian 根文件系统，Android 14 用户实际执行 Linux 并初始化独立环境。完整 APT/工具链实测仍逐项完善。 |
+| 2 | 图形 MVP | 真 Wayland server/ANativeWindow SHM；Android 14 用户实际看到 ARM64 Rust 测试色块和帧回调。真实多点触控协议主机测试通过；GTK/IME/旋转待验。 |
+| 3 | 真 Denial Mobile | **Dev5 Android 14 真实官方 Flutter Shell 32 帧有图像，里程碑已达。** Dev6 修正上下镜像、持续会话和独立日志；Shell 手势、实际应用启动、Kitty、Settings、窗口路由及旋转尚待验证与完善。 |
+| 4 | GPU 与性能 | EGL/Vulkan、Turnip/Zink/vendor GPU 与真实渲染器/回退测量。尚未实现硬件加速。 |
+| 5 | 深度 Android 集成 | 双向剪贴板、音频、SAF、通知、电池亮度、系统原生应用、外屏/默认桌面、多窗口、环境备份。尚未完成。 |
 
-### 下一步工程门槛（阶段 2）
+## 当前下一步
 
-1. Android 12–16 ARM64 至少一台实际设备运行 0.1 alpha，收集自检退出码。
-2. 单独构建小型真实 Wayland server，Android app 内 JNI 与 ANativeWindow，
-   将 guest Linux 客户端的真实 wl_shm buffer 送往 Surface；不画模拟窗口。
-3. 处理私有 socket、fd 交换、frame callback、窗口 resize/旋转与输入设备。
-4. CPU baseline 验证后再增加 EGL/Vulkan transport，把 Denial 原 frontend
-   与 output backend 接起来；仅在真实官方 Mobile Shell 启动时宣布阶段 3。
+1. 确认 Dev6 正常方向、正确时间、可连续运行及实际触控。
+2. 按需开放真实 Shell 应用启动请求、guest Wayland frame tick 与窗口纹理更新；验证 Kitty 和 Settings。
+3. 建立触摸到真正 Linux 窗口、中文输入法及旋转/生命周期。
+4. 再探索真实 GPU 加速；基础 SHM 软件渲染保留为回退。
 
-### 性能测量（未测，不是承诺）
+## 性能目标（尚未实测）
+空闲 RAM <1GB、热启动 <5s、60 FPS 是优化目标。最终需真实设备的 PSS/RSS、帧时间、温度、功耗和渲染器报告。
 
-空闲 RAM <1GB、冷/热启动 <5s、60FPS 是优化目标。需要设备型号、Android
-版本、分辨率、实际 GPU renderer、进程 RSS/PSS、帧时序及反复测量。
+### GPU 提前测试（Dev8）
+- [x] Android GLES2 真实 Wayland SHM 纹理呈现、CPU fallback。
+- [x] 来宾实际 EGL 像素回读与 Zink 自动探测，软件拒绝/回退。
+- [ ] Adreno 650 真机确认 GLES renderer 及来宾 KGSL 状态。
+- [ ] 自建 ARM64 glibc Turnip/KGSL + Zink ICD、真实 Linux 应用渲染验证。
+- [ ] 外部应用触控路由、Kitty 修复、降低 SHM 拷贝开销。
+
+### Dev9
+- [x] 真机证实 Dev8 宿主 Adreno 650 实际呈现；不等同 Linux GPU。
+- [x] 独立真实 ARM64 GNU Mesa 26.1.0 KGSL Turnip/Zink 构建方案及来宾启动路径。
+- [x] 原生 Wayland 客户端输入路由与真实 compositor GL_RENDERER 日志。
+- [ ] 真机验证来宾 GPU、Settings 实际触控、Kitty 启动、D-Bus。
+- [ ] 后续减少 SHM 拷贝与 Android 原生服务集成。
+
+- Dev15：保留默认混合渲染；最后一次 GPU EGL 窗口试验改为真实纹理读回 SHM，硬件色块测试失败自动回退。
+- 阶段 5 首项：SAF 文件导入 / 导出及 Debian 共享路径；其余优先剪贴板、中文 IME、音频，然后 Android 状态和启动器。

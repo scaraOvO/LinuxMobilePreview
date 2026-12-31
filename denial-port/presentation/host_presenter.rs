@@ -5,7 +5,7 @@
 //! runtime/targets and call this module rather than KMS output_scheduler.
 #![allow(dead_code)]
 use crate::flutter_runtime::{FlutterRuntime, ReadyOutputFrame};
-use crate::host_present_transport::{Event, FrameId, Geometry, Sink};
+use crate::host_present_transport::{Event, FrameId, Geometry, Sink, TouchEvent};
 use denial_core::host_output::HostOutput;
 use denial_core::topology::OutputId;
 use std::collections::BTreeMap;
@@ -53,6 +53,7 @@ pub(crate) enum HostPresentationEvent {
     /// Frame contents/readback allocation have been dropped after submit;
     /// remaining metadata/feedback is passed to the future host event loop.
     Complete {frame:ReadyOutputFrame,host_callback_ms:u32,current:bool},
+    Touch(TouchEvent),
     Closed,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -69,6 +70,23 @@ impl HostPresenter {
     pub(crate) fn new(sink:Sink)->Self{
         Self{sink,geometry:None,map:None,pending:None,flight:BTreeMap::new(),serial:0}
     }
+    /// Negotiate the real host output before constructing an engine pool.
+    pub(crate) fn negotiate(&mut self, timeout: Duration) -> Result<Geometry, Box<dyn Error>> {
+        let start=std::time::Instant::now();
+        while start.elapsed()<timeout {
+            self.sink.dispatch(timeout.saturating_sub(start.elapsed()).min(Duration::from_millis(100)))?;
+            while let Some(event)=self.sink.event(){
+                match event {
+                    Event::Configured(geometry)=>self.geometry=Some(geometry),
+                    Event::Closed=>return Err("host closed before configure".into()),
+                    _=>return Err("host frame callback before first submission".into()),
+                }
+            }
+            if let Some(geometry)=self.geometry {return Ok(geometry)}
+        }
+        Err("host did not configure within timeout".into())
+    }
+    pub(crate) fn enable_touch(&mut self)->io::Result<()> { self.sink.enable_touch() }
     pub(crate) fn drained(&self)->bool{self.pending.is_none()&&self.flight.is_empty()}
     /// Only after outstanding references are drained and the *real* Denial
     /// frontend topology/targets reflect the new configure.
@@ -97,6 +115,13 @@ impl HostPresenter {
                     if f.id!=id||f.retired{return Err("duplicate/stale Wayland release".into())}
                     runtime.release_output(f.frame.output_id,f.frame.index)?;
                     f.retired=true;
+                },
+                Event::Touch(touch)=>{
+                    if self.map.is_some_and(|m|m.wayland.surface_generation==touch.surface_generation
+                        && m.wayland.topology_epoch==touch.topology_epoch
+                        && host.accepts_present(touch.surface_generation,m.denial_epoch)) {
+                        events.push(HostPresentationEvent::Touch(touch));
+                    }
                 },
                 Event::Closed=>{self.map=None;events.push(HostPresentationEvent::Closed)}
             }

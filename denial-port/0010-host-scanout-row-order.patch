@@ -1,0 +1,77 @@
+diff --git a/compositor/core/src/host_output.rs b/compositor/core/src/host_output.rs
+index 3e3a69e2..b3f3c771 100644
+--- a/compositor/core/src/host_output.rs
++++ b/compositor/core/src/host_output.rs
+@@ -207,8 +207,29 @@ impl HostRgbaFrame {
+             .checked_mul(4)
+     }
+ 
+-    /// OpenGL readback starts at the lower-left, not at the host's top row.
+-    /// Rotate rows in-place without guessing channel order or forcing alpha.
++    /// Denial's per-output engine target already inverts its GLES Y axis for
++    /// physical scanout. The first memory row therefore is logical screen
++    /// top, even when glReadPixels reads GL y=0 first. Do not invert it again.
++    pub fn from_denial_scanout_rgba(
++        surface_generation: u64,
++        topology_epoch: u64,
++        size: PixelSize,
++        rgba: Vec<u8>,
++    ) -> Option<Self> {
++        if surface_generation == 0 || topology_epoch == 0 || Self::byte_len(size)? != rgba.len() {
++            return None;
++        }
++        Some(Self {
++            surface_generation,
++            topology_epoch,
++            size,
++            stride: (size.width as usize).checked_mul(4)?,
++            rgba,
++        })
++    }
++
++    /// Generic non-scanout GL FBOs start with the lower-left row.
++    /// Not the Denial engine's already inverted native output target.
+     pub fn from_gl_rgba(
+         surface_generation: u64,
+         topology_epoch: u64,
+@@ -270,6 +291,18 @@ mod tests {
+         assert!(HostRgbaFrame::byte_len(PixelSize::new(u32::MAX, 1)).is_none());
+     }
+ 
++    #[test]
++    fn denial_scanout_keeps_engine_inverted_rows_exactly() {
++        let size = PixelSize::new(2, 3);
++        let rows: Vec<u8> = (1..=24).collect();
++        let frame = HostRgbaFrame::from_denial_scanout_rgba(7, 4, size, rows.clone()).unwrap();
++        assert_eq!(frame.rgba, rows);
++        assert_eq!(frame.stride, 8);
++        assert_eq!((frame.surface_generation, frame.topology_epoch), (7, 4));
++        assert!(HostRgbaFrame::from_denial_scanout_rgba(0, 4, size, vec![0;24]).is_none());
++        assert!(HostRgbaFrame::from_denial_scanout_rgba(7, 4, size, vec![0;23]).is_none());
++    }
++
+     #[test]
+     fn host_pixels_drive_the_real_flutter_render_plan() {
+         let host = HostOutput::new(surface(1, 1080, 2400)).unwrap();
+diff --git a/compositor/src/bin/deniald/flutter_runtime/renderer/host_gles.rs b/compositor/src/bin/deniald/flutter_runtime/renderer/host_gles.rs
+index fdb81778..33f5e254 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/host_gles.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/host_gles.rs
+@@ -217,7 +217,7 @@ impl HostReadbackApi {
+         if error != gl::NO_ERROR {
+             return Err(format!("host GLES framebuffer readback failed: {error:#x}").into());
+         }
+-        HostRgbaFrame::from_gl_rgba(surface_generation, topology_epoch, size, rgba)
++        HostRgbaFrame::from_denial_scanout_rgba(surface_generation, topology_epoch, size, rgba)
+             .ok_or_else(|| "invalid completed host frame".into())
+     }
+ }
+@@ -286,7 +286,7 @@ mod tests {
+         assert_eq!(
+             frame.rgba,
+             vec![
+-                0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255
++                255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255
+             ]
+         );
+         assert_eq!(frame.stride, 8);

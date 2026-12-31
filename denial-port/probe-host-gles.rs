@@ -63,8 +63,8 @@ fn main()->Result<(),Box<dyn Error>> { unsafe {
     let target=create_host_gles_target(gl,&EGLDisplayHandle,&pool,0,depth)?;
     let cc:unsafe extern "system" fn(f32,f32,f32,f32)=mem::transmute(get_proc_address("glClearColor"));let clear:unsafe extern "system" fn(u32)=mem::transmute(get_proc_address("glClear"));
     (gl.bind_framebuffer)(gl::FRAMEBUFFER,target.render_framebuffer);(gl.enable)(gl::SCISSOR_TEST);(gl.scissor)(0,0,2,1);cc(1.,0.,0.,1.);clear(gl::COLOR_BUFFER_BIT);(gl.scissor)(0,1,2,1);cc(0.,0.,1.,1.);clear(gl::COLOR_BUFFER_BIT);(gl.disable)(gl::SCISSOR_TEST);
-    let frame=api.read(gl,target.render_framebuffer,target.size,7,4)?;assert_eq!(frame.rgba,vec![0,0,255,255,0,0,255,255,255,0,0,255,255,0,0,255]);assert_eq!(frame.stride,8);assert_eq!((frame.surface_generation,frame.topology_epoch),(7,4));
+    let frame=api.read(gl,target.render_framebuffer,target.size,7,4)?;assert_eq!(frame.rgba,vec![255,0,0,255,255,0,0,255,0,0,255,255,0,0,255,255]);assert_eq!(frame.stride,8);assert_eq!((frame.surface_generation,frame.topology_epoch),(7,4));
     destroy_targets(gl,&EGLDisplayHandle,&mut vec![target]);(gl.delete_renderbuffers)(1,&depth);assert_ne!(eglMakeCurrent(display,ptr::null_mut(),ptr::null_mut(),ptr::null_mut()),0);eglDestroySurface(display,surface);eglDestroyContext(display,context);eglTerminate(display);
-    println!("PASS: real GL RGBA8 FBO allocation + stencil attachment + exact 2x2 glReadPixels + generation and top-row conversion");
+    println!("PASS: real GL RGBA8 FBO allocation + stencil attachment + exact 2x2 glReadPixels + generation and native Denial scanout row preservation");
     Ok(())
 }}

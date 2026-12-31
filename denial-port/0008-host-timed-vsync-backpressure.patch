@@ -1,0 +1,219 @@
+diff --git a/compositor/src/bin/deniald/flutter_runtime.rs b/compositor/src/bin/deniald/flutter_runtime.rs
+index 6bf1f817..06f96ef4 100644
+--- a/compositor/src/bin/deniald/flutter_runtime.rs
++++ b/compositor/src/bin/deniald/flutter_runtime.rs
+@@ -679,6 +679,7 @@ pub struct FlutterRuntime {
+     device_pixel_ratio: f64,
+     frame_interval: Duration,
+     kms_frame_clock_enabled: bool,
++    host_timed_vsync: Option<engine_session::HostTimedVsyncClock>,
+     outputs_visible: Option<bool>,
+     lock_frame_gate: lock_frame::LockFrameGate,
+     fingerprint_scene: fingerprint_scene::FingerprintScene,
+diff --git a/compositor/src/bin/deniald/flutter_runtime/engine_session.rs b/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
+index d845a915..9f8f2338 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
+@@ -4,6 +4,24 @@ use std::ffi::OsStr;
+ 
+ use super::*;
+ 
++pub(super) struct HostTimedVsyncClock {
++    next_tick: Instant,
++    requested_at: Option<Instant>,
++}
++impl HostTimedVsyncClock {
++    fn new(now: Instant) -> Self { Self { next_tick: now, requested_at: None } }
++    fn record_request(&mut self, now: Instant, interval: Duration) {
++        self.next_tick = now + interval;
++        self.requested_at = Some(now);
++    }
++    fn request_expired(&self, now: Instant, interval: Duration) -> bool {
++        self.requested_at.is_some_and(|start| {
++            now.saturating_duration_since(start) >= interval.saturating_mul(3).max(Duration::from_millis(100))
++        })
++    }
++}
++
++
+ #[cfg(test)]
+ #[path = "engine_session/tests.rs"]
+ mod tests;
+@@ -375,6 +393,7 @@ impl FlutterRuntime {
+             device_pixel_ratio,
+             frame_interval,
+             kms_frame_clock_enabled: false,
++            host_timed_vsync: None,
+             outputs_visible: None,
+             lock_frame_gate: lock_frame::LockFrameGate::default(),
+             fingerprint_scene: fingerprint_scene::FingerprintScene::default(),
+@@ -561,7 +580,7 @@ impl FlutterRuntime {
+                     generation,
+                     event: EngineEvent::Vsync(baton),
+                 } if generation == self.generation => {
+-                    if !self.kms_frame_clock_enabled {
++                    if !self.kms_frame_clock_enabled && self.host_timed_vsync.is_none() {
+                         if !self.handler.try_request_frame() {
+                             return Err(
+                                 "Flutter requested a timed vsync while its producer was busy"
+@@ -712,6 +731,39 @@ impl FlutterRuntime {
+         self.frame_ready_observed = self.handler.has_ready_frames();
+     }
+ 
++    /// Host presentation has a nominal timer clock and genuine buffer releases,
++    /// not KMS page flips. Vsync events wake the loop; they must not abort merely
++    /// because the preceding software raster task has not finished.
++    pub(crate) fn enable_host_timed_vsync(&mut self) {
++        self.host_timed_vsync = Some(HostTimedVsyncClock::new(Instant::now()));
++    }
++
++    pub(crate) fn dispatch_host_timed_vsync(&mut self, now: Instant) -> Result<(), Box<dyn Error>> {
++        let Some(clock) = self.host_timed_vsync.as_mut() else { return Ok(()) };
++        if clock.request_expired(now, self.frame_interval) {
++            // An engine frame may contain no actual raster task. Only retire
++            // the Requested state, never Rasterizing or Preparing.
++            self.handler.expire_requested_frame();
++            clock.requested_at = None;
++        }
++        if now < clock.next_tick { return Ok(()) }
++        let Some(baton) = self.handler.peek_pending_vsync() else { return Ok(()) };
++        if !self.handler.try_request_frame() { return Ok(()) }
++        self.collect_external_texture_updates();
++        if let Err(error) = self.publish_external_texture_transaction() {
++            self.handler.expire_requested_frame();
++            return Err(error);
++        }
++        if let Err(error) = self.host().engine().on_vsync_after(baton, self.frame_interval) {
++            self.handler.expire_requested_frame();
++            return Err(error.into());
++        }
++        self.handler.complete_vsync(baton);
++        let clock = self.host_timed_vsync.as_mut().expect("host clock enabled");
++        clock.record_request(now, self.frame_interval);
++        Ok(())
++    }
++
+     pub fn enable_kms_frame_clock(&mut self) {
+         self.kms_frame_clock_enabled = true;
+     }
+diff --git a/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs b/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
+index cfbda47d..89948b85 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
+@@ -178,3 +178,15 @@ fn host_prepared_pool_rejects_new_surface_generation() {
+     assert!(config(7).validate(&config(7)).is_ok());
+     assert!(config(7).validate(&config(8)).is_err());
+ }
++
++#[test]
++fn host_timer_paces_and_expires_reservation_only_after_grace() {
++    let t = Instant::now();
++    let interval = Duration::from_millis(16);
++    let mut clock = HostTimedVsyncClock::new(t);
++    assert!(!clock.request_expired(t, interval));
++    clock.record_request(t, interval);
++    assert_eq!(clock.next_tick, t + interval);
++    assert!(!clock.request_expired(t + Duration::from_millis(99), interval));
++    assert!(clock.request_expired(t + Duration::from_millis(100), interval));
++}
+diff --git a/compositor/src/bin/deniald/flutter_runtime/output_pipeline.rs b/compositor/src/bin/deniald/flutter_runtime/output_pipeline.rs
+index ffdb6a36..e5bce4ec 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/output_pipeline.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/output_pipeline.rs
+@@ -1423,6 +1423,10 @@ impl PendingVsyncBatons {
+         !self.values.is_empty()
+     }
+ 
++    pub(super) fn peek_next(&self) -> Option<isize> {
++        self.values.front().copied()
++    }
++
+     pub(super) fn take_next(&mut self) -> Option<isize> {
+         self.values.pop_front()
+     }
+diff --git a/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs b/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
+index 01dc3bb8..6e47c9f6 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
+@@ -1876,6 +1876,14 @@ impl FlutterGlHandler {
+         lock(&self.pending_vsync_batons).restore_front(baton);
+     }
+ 
++    pub(in crate::flutter_runtime) fn peek_pending_vsync(&self) -> Option<isize> {
++        lock(&self.pending_vsync_batons).peek_next()
++    }
++
++    pub(in crate::flutter_runtime) fn expire_requested_frame(&self) -> bool {
++        self.producer.expire_request()
++    }
++
+     pub(in crate::flutter_runtime) fn has_pending_vsync(&self) -> bool {
+         lock(&self.pending_vsync_batons).has_pending()
+     }
+diff --git a/compositor/src/bin/deniald/flutter_runtime/renderer/texture.rs b/compositor/src/bin/deniald/flutter_runtime/renderer/texture.rs
+index fb9674cf..0f147e71 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/texture.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/texture.rs
+@@ -1042,6 +1042,16 @@ impl ProducerArbiter {
+             .is_ok()
+     }
+ 
++    /// Retire an unconsumed timer reservation without stealing an active
++    /// raster transaction. If the raster won the CAS, its completion owns it.
++    pub(in crate::flutter_runtime) fn expire_request(&self) -> bool {
++        self.state.compare_exchange(
++            FlutterProducerState::Requested.as_u8(),
++            FlutterProducerState::Idle.as_u8(),
++            Ordering::AcqRel, Ordering::Acquire,
++        ).is_ok()
++    }
++
+     pub(in crate::flutter_runtime) fn cancel_request(&self) {
+         self.state
+             .store(FlutterProducerState::Idle.as_u8(), Ordering::Release);
+@@ -1983,3 +1993,25 @@ mod cache_retirement_tests {
+         assert!(slot_shm.try_consume_bypass(&baseline, interval).is_none());
+     }
+ }
++
++#[cfg(test)]
++mod host_timed_producer_tests {
++    use super::*;
++    #[test]
++    fn expiration_retires_only_unconsumed_request() {
++        let p = ProducerArbiter::new();
++        assert!(!p.expire_request());
++        assert!(p.try_request());
++        assert!(!p.try_request());
++        assert!(p.expire_request());
++        assert!(p.try_request());
++        assert!(p.begin_raster());
++        assert!(!p.expire_request());
++        assert!(!p.try_request());
++        p.begin_present();
++        assert!(!p.expire_request());
++        assert!(!p.try_request());
++        assert_eq!(p.finish(), FlutterProducerState::Preparing);
++        assert!(p.try_request());
++    }
++}
+diff --git a/compositor/src/bin/deniald/host_session.rs b/compositor/src/bin/deniald/host_session.rs
+index 001cd098..31392ce0 100644
+--- a/compositor/src/bin/deniald/host_session.rs
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -79,6 +79,7 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+         ..RuntimeState::default()
+     };
+     let result=(||->Result<(),Box<dyn Error>>{
++        runtime.enable_host_timed_vsync();
+         runtime.set_outputs_visible(true)?;
+         presenter.enable_touch()?;
+         let start=Instant::now();
+@@ -114,6 +115,7 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+             runtime.process_input_batch(&mut state.flutter_input)?;
+             if frames.is_some_and(|n|completed>=n){return Ok(())}
+             while matches!(presenter.submit_next(&mut runtime,&host)?,Submit::Submitted) {}
++            runtime.dispatch_host_timed_vsync(Instant::now())?;
+             // Readiness comes from actual events; bound the initial polling
+             // interval without spinning or blocking the Flutter task runner.
+             let wait=runtime.next_dispatch_timeout(Instant::now()).min(Duration::from_millis(5));

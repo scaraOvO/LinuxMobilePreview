@@ -1,0 +1,649 @@
+diff --git a/compositor/src/bin/deniald/flutter_runtime/input.rs b/compositor/src/bin/deniald/flutter_runtime/input.rs
+index 60ce1a7..80d4259 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/input.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/input.rs
+@@ -408,7 +408,7 @@ impl InputQueue {
+     /// Direct surface-local contact from the genuine nested Wayland seat.
+     /// A wl_touch timestamp has an unspecified origin and wraps at 32 bits;
+     /// leave sampled_at unset so the Flutter engine uses its own clock.
+-    /// Only the official shell receives these first-preview contacts.
++    /// Only contacts selected by the native router for Flutter reach this queue.
+     #[cfg(feature = "host-presented")]
+     pub(crate) fn handle_host_touch(&mut self, event: crate::host_present_transport::TouchEvent) {
+         use crate::host_present_transport::TouchKind;
+diff --git a/compositor/src/bin/deniald/host_session.rs b/compositor/src/bin/deniald/host_session.rs
+index e7e7cc5..5ff222a 100644
+--- a/compositor/src/bin/deniald/host_session.rs
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -109,6 +109,9 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+             let mut events=std::mem::take(&mut state.flutter_events);
+             runtime.observe_frame_ready_events(&mut events);
+             runtime.process_events(events)?;
++            // Use the native authentication boundary before routing touches;
++            // an old client capture must be canceled when the shell locks.
++            flutter_service_sync::synchronize_authentication_boundary(&mut state);
+             // Real upstream scene startup is required even when no Linux
+             // client is mapped: the initial empty publication establishes
+             // Flutter's authoritative window list. Do not invent a KMS
+@@ -136,7 +139,7 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+                     HostPresentationEvent::Complete{current:false,..}=>{},
+                     HostPresentationEvent::Geometry(next) if next==configured=>{},
+                     HostPresentationEvent::Geometry(_)=>return Err("host resized during first-frame preview; restart at new geometry".into()),
+-                    HostPresentationEvent::Touch(event)=>state.flutter_input.handle_host_touch(event),
++                    HostPresentationEvent::Touch(event)=>wayland_frontend::process_host_touch(&mut state,event),
+                     HostPresentationEvent::Closed=>return Err("host display closed".into()),
+                 }
+             }
+@@ -179,7 +182,7 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+         if frames.is_some_and(|n|completed<n){return Err(format!("only {completed} official Flutter outputs acknowledged").into())}
+         Ok(())
+     })();
+-    state.flutter_input.cancel_device_lifecycles(false,true);
++    wayland_frontend::reset_all_input_devices(&mut state);
+     // Retire any fingers before stopping the actual Flutter Engine.
+     let _=runtime.process_input_batch(&mut state.flutter_input);
+     let retire=presenter.shutdown(&runtime);
+diff --git a/compositor/src/bin/deniald/wayland_frontend.rs b/compositor/src/bin/deniald/wayland_frontend.rs
+index 5f89b61..170a876 100644
+--- a/compositor/src/bin/deniald/wayland_frontend.rs
++++ b/compositor/src/bin/deniald/wayland_frontend.rs
+@@ -288,6 +288,8 @@ use handlers::{MAX_WAYLAND_CLIENTS, WaylandClientBudget};
+ use idle_inhibit::IdleInhibitors;
+ use input::{ClientInputRoute, RoutedPointerTarget};
+ pub(super) use input::{init_libinput, reset_all_input_devices};
++#[cfg(feature = "host-presented")]
++pub(super) use input::flutter_route::process_host_touch;
+ pub(super) use input::{
+     install_keyboard_settings, install_mouse_settings, install_touchpad_settings,
+ };
+diff --git a/compositor/src/bin/deniald/wayland_frontend/input.rs b/compositor/src/bin/deniald/wayland_frontend/input.rs
+index 9d75db5..fee6385 100644
+--- a/compositor/src/bin/deniald/wayland_frontend/input.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/input.rs
+@@ -78,6 +78,9 @@ mod emulated;
+ mod fcitx;
+ #[path = "input/flutter_route.rs"]
+ pub(super) mod flutter_route;
++#[cfg(feature = "host-presented")]
++#[path = "input/host_touch_geometry.rs"]
++mod host_touch_geometry;
+ #[path = "input/tablet.rs"]
+ mod tablet;
+ #[path = "input/trigger_touch.rs"]
+diff --git a/compositor/src/bin/deniald/wayland_frontend/input/flutter_route.rs b/compositor/src/bin/deniald/wayland_frontend/input/flutter_route.rs
+index 24d38e5..76e689a 100644
+--- a/compositor/src/bin/deniald/wayland_frontend/input/flutter_route.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/input/flutter_route.rs
+@@ -325,7 +325,6 @@ pub(super) fn process_flutter_input_event(
+     touch_mapping: Option<(Rectangle<i32, Logical>, OutputTransform)>,
+ ) -> bool {
+     debug_assert!(!matches!(&event, InputEvent::Keyboard { .. }));
+-    let secure_locked = state.secure_session_locked();
+     match &event {
+         InputEvent::PointerMotion { event: motion, .. } => route_relative_pointer_motion(
+             state,
+@@ -345,19 +344,98 @@ pub(super) fn process_flutter_input_event(
+             route_pointer_button(state, button.button_code(), button.state(), button.time())
+         }
+         InputEvent::PointerAxis { event: axis, .. } => route_scroll(state, axis),
+-        InputEvent::TouchDown {
+-            event: touch_event, ..
+-        } => {
++        InputEvent::TouchDown { event: touch_event, .. } => {
++            let position = Some({
++                let frontend = state.frontend();
++                let (bounds, transform) = touch_mapping
++                    .unwrap_or_else(|| touch_device_mapping(frontend, &touch_event.device()));
++                output_bound_absolute_position(touch_event, bounds, transform)
++            });
++            route_touch(state, RoutedTouch {
++                phase: TouchPhase::Down, slot: touch_event.slot(), time: touch_event.time(),
++                position, source: FlutterTouchSource::Libinput(&event),
++            })
++        }
++        InputEvent::TouchMotion { event: touch_event, .. } => {
++            let position = Some({
++                let frontend = state.frontend();
++                let (bounds, transform) = touch_mapping
++                    .unwrap_or_else(|| touch_device_mapping(frontend, &touch_event.device()));
++                output_bound_absolute_position(touch_event, bounds, transform)
++            });
++            route_touch(state, RoutedTouch {
++                phase: TouchPhase::Motion, slot: touch_event.slot(), time: touch_event.time(),
++                position, source: FlutterTouchSource::Libinput(&event),
++            })
++        }
++        InputEvent::TouchUp { event: touch_event, .. } => {
++            let position = None;
++            route_touch(state, RoutedTouch {
++                phase: TouchPhase::Up, slot: touch_event.slot(), time: touch_event.time(),
++                position, source: FlutterTouchSource::Libinput(&event),
++            })
++        }
++        InputEvent::TouchCancel { event: touch_event, .. } => {
++            let position = None;
++            route_touch(state, RoutedTouch {
++                phase: TouchPhase::Cancel, slot: touch_event.slot(), time: touch_event.time(),
++                position, source: FlutterTouchSource::Libinput(&event),
++            })
++        }
++        InputEvent::TouchFrame { .. } => frame_routed_touch(state),
++        _ => false,
++    }
++}
++
++/// Backend-neutral touch event; the actual client hit test, capture, gestures,
++/// text focus, and Wayland events are shared with native libinput dispatch.
++#[derive(Clone, Copy)]
++enum TouchPhase { Down, Motion, Up, Cancel }
++
++enum FlutterTouchSource<'a> {
++    Libinput(&'a InputEvent<LibinputInputBackend>),
++    #[cfg(feature = "host-presented")]
++    Host(crate::host_present_transport::TouchEvent),
++}
++
++struct RoutedTouch<'a> {
++    phase: TouchPhase,
++    slot: smithay::backend::input::TouchSlot,
++    time: InputTime,
++    position: Option<Point<f64, Logical>>,
++    source: FlutterTouchSource<'a>,
++}
++
++impl RoutedTouch<'_> {
++    fn flutter_at(&self, state: &mut RuntimeState, x: f64, y: f64) {
++        match &self.source {
++            FlutterTouchSource::Libinput(event) => state.flutter_input.handle_touch_at(event, x, y),
++            #[cfg(feature = "host-presented")]
++            FlutterTouchSource::Host(event) => state.flutter_input.handle_host_touch(
++                crate::host_present_transport::TouchEvent { x, y, ..*event },
++            ),
++        }
++    }
++
++    fn flutter_end(&self, state: &mut RuntimeState) {
++        match &self.source {
++            FlutterTouchSource::Libinput(event) => state.flutter_input.handle(event),
++            #[cfg(feature = "host-presented")]
++            FlutterTouchSource::Host(event) => state.flutter_input.handle_host_touch(*event),
++        }
++    }
++}
++
++fn route_touch(state: &mut RuntimeState, event: RoutedTouch<'_>) -> bool {
++    let slot = i32::from(event.slot);
++    let secure_locked = state.secure_session_locked();
++    match event.phase {
++        TouchPhase::Down => {
+             let serial = SERIAL_COUNTER.next_serial();
+-            let slot = i32::from(touch_event.slot());
+             state.frontend_mut().edge_swipe_candidates.remove(&slot);
+             let (position, scene_position, software_keyboard_touch, deck_origin) = {
+                 let frontend = state.frontend_mut();
+-                let position = {
+-                    let (bounds, transform) = touch_mapping
+-                        .unwrap_or_else(|| touch_device_mapping(frontend, &touch_event.device()));
+-                    output_bound_absolute_position(touch_event, bounds, transform)
+-                };
++                let position = event.position.expect("positioned touch");
+                 let scene_position = position - frontend.atlas_origin;
+                 let deck_origin = frontend.input_deck_output.and_then(|id| {
+                     frontend
+@@ -429,7 +507,7 @@ pub(super) fn process_flutter_input_event(
+                         .input_layout
+                         .as_ref()
+                         .is_some_and(|layout| !layout.exclusive_shell());
+-                let time = touch_event.time().micros();
++                let time = event.time.micros();
+                 let gesture = if desktop_background {
+                     frontend
+                         .touch_gestures
+@@ -464,15 +542,11 @@ pub(super) fn process_flutter_input_event(
+                     frontend.flutter_touch_slots.insert(slot);
+                     frontend.flutter_touch_press = Some(FlutterTouchPress {
+                         slot,
+-                        time: touch_event.time(),
++                        time: event.time,
+                         location: position,
+                     });
+                     let scale = frontend.atlas_scale;
+-                    state.flutter_input.handle_touch_at(
+-                        &event,
+-                        scene_position.x * scale,
+-                        scene_position.y * scale,
+-                    );
++                    event.flutter_at(state, scene_position.x * scale, scene_position.y * scale);
+                     false
+                 }
+                 InputTarget::Client(mut route) => {
+@@ -503,6 +577,28 @@ pub(super) fn process_flutter_input_event(
+                                 .and_then(|grab| grab.focus().cloned())
+                         })
+                         .flatten();
++                    // Host-only correction: the initial Smithay session focus
++                    // remains authoritative for all client fingers. Preserve
++                    // the first route's projection even when another finger
++                    // lands over a different guest window. Never activate the
++                    // second window while its contact belongs to the first.
++                    #[cfg(feature = "host-presented")]
++                    let host_focus_unchanged = if matches!(&event.source, FlutterTouchSource::Host(_))
++                        && active_session_focus.is_some()
++                    {
++                        // Every existing host route was already normalized to
++                        // the initial projection. A grab without a surviving
++                        // route cannot safely accept another client contact.
++                        let Some(captured) = state.frontend().client_touch_routes.values().next() else {
++                            return false;
++                        };
++                        let unchanged = route.region.window_id == captured.region.window_id
++                            && route.surface == captured.surface;
++                        route = captured.clone();
++                        unchanged
++                    } else { true };
++                    #[cfg(not(feature = "host-presented"))]
++                    let host_focus_unchanged = true;
+                     let focus_matches_route = if let Some(session_focus) = active_session_focus {
+                         let session_widget_id = state
+                             .frontend()
+@@ -552,14 +648,18 @@ pub(super) fn process_flutter_input_event(
+                         state,
+                         Some(focus),
+                         &DownEvent {
+-                            slot: touch_event.slot(),
++                            slot: event.slot,
+                             location,
+                             serial,
+-                            time: touch_event.time(),
++                            time: event.time,
+                         },
+                     );
++                    #[cfg(feature = "host-presented")]
++                    if matches!(&event.source, FlutterTouchSource::Host(_)) {
++                        info!(slot, "host touch Down dispatched through Smithay client route");
++                    }
+                     let shared_widget_id =
+-                        (focus_matches_route && !secure_locked && route.region.shared_touch())
++                        (host_focus_unchanged && focus_matches_route && !secure_locked && route.region.shared_touch())
+                             .then_some(route.widget_id)
+                             .flatten();
+                     let scale = {
+@@ -570,7 +670,7 @@ pub(super) fn process_flutter_input_event(
+                             ClientTouchPress {
+                                 slot,
+                                 serial,
+-                                time: touch_event.time(),
++                                time: event.time,
+                                 location: position,
+                             },
+                         );
+@@ -580,7 +680,7 @@ pub(super) fn process_flutter_input_event(
+                                 &layout.edge_swipe_regions,
+                                 scene_position,
+                                 position,
+-                                touch_event.time().micros(),
++                                event.time.micros(),
+                             )
+                         });
+                         if let Some(candidate) = candidate {
+@@ -594,11 +694,7 @@ pub(super) fn process_flutter_input_event(
+                         frontend.atlas_scale
+                     };
+                     if shared_widget_id.is_some() {
+-                        state.flutter_input.handle_touch_at(
+-                            &event,
+-                            scene_position.x * scale,
+-                            scene_position.y * scale,
+-                        );
++                        event.flutter_at(state, scene_position.x * scale, scene_position.y * scale);
+                     }
+                     if scene_changed {
+                         state.scene_sync.mark_dirty();
+@@ -607,17 +703,10 @@ pub(super) fn process_flutter_input_event(
+                 }
+             }
+         }
+-        InputEvent::TouchMotion {
+-            event: touch_event, ..
+-        } => {
+-            let slot = i32::from(touch_event.slot());
++        TouchPhase::Motion => {
+             let (position, scene_position) = {
+                 let frontend = state.frontend();
+-                let position = {
+-                    let (bounds, transform) = touch_mapping
+-                        .unwrap_or_else(|| touch_device_mapping(frontend, &touch_event.device()));
+-                    output_bound_absolute_position(touch_event, bounds, transform)
+-                };
++                let position = event.position.expect("positioned touch");
+                 (position, position - frontend.atlas_origin)
+             };
+             let deck_contact = state.input_deck.screen_gestures.contains(slot);
+@@ -625,7 +714,7 @@ pub(super) fn process_flutter_input_event(
+                 let update = state.input_deck.screen_gestures.motion(
+                     slot,
+                     (position.x, position.y),
+-                    touch_event.time().micros(),
++                    event.time.micros(),
+                 );
+                 let consume = update.consume;
+                 let changed = super::super::input_deck::apply_screen_gesture_update(state, update);
+@@ -639,7 +728,7 @@ pub(super) fn process_flutter_input_event(
+                 state.frontend_mut().touch_gestures.motion_at(
+                     slot,
+                     position,
+-                    touch_event.time().micros(),
++                    event.time.micros(),
+                 )
+             };
+             let gesture_consumed = gesture.consume;
+@@ -648,40 +737,28 @@ pub(super) fn process_flutter_input_event(
+                 return flush_clients;
+             }
+             if state.frontend().shell_touch_grab_slot == Some(slot) {
+-                return move_shell_touch_grab(state, position, touch_event.time());
++                return move_shell_touch_grab(state, position, event.time);
+             }
+             let flutter_target = state.frontend().flutter_touch_slots.contains(&slot);
+             if flutter_target {
+                 let scale = state.frontend().atlas_scale;
+-                state.flutter_input.handle_touch_at(
+-                    &event,
+-                    scene_position.x * scale,
+-                    scene_position.y * scale,
+-                );
++                event.flutter_at(state, scene_position.x * scale, scene_position.y * scale);
+                 return false;
+             }
+             let observed_widget = state
+                 .frontend()
+                 .flutter_observed_touch_slots
+                 .contains_key(&slot);
+-            if claim_edge_swipe(state, slot, position, touch_event.time().micros()) {
++            if claim_edge_swipe(state, slot, position, event.time.micros()) {
+                 if observed_widget {
+                     let scale = state.frontend().atlas_scale;
+-                    state.flutter_input.handle_touch_at(
+-                        &event,
+-                        scene_position.x * scale,
+-                        scene_position.y * scale,
+-                    );
++                    event.flutter_at(state, scene_position.x * scale, scene_position.y * scale);
+                 }
+                 return true;
+             }
+             if observed_widget {
+                 let scale = state.frontend().atlas_scale;
+-                state.flutter_input.handle_touch_at(
+-                    &event,
+-                    scene_position.x * scale,
+-                    scene_position.y * scale,
+-                );
++                event.flutter_at(state, scene_position.x * scale, scene_position.y * scale);
+             }
+             let motion_target = {
+                 let frontend = state.frontend();
+@@ -700,9 +777,9 @@ pub(super) fn process_flutter_input_event(
+                     state,
+                     focus,
+                     &TouchMotionEvent {
+-                        slot: touch_event.slot(),
++                        slot: event.slot,
+                         location,
+-                        time: touch_event.time(),
++                        time: event.time,
+                     },
+                 );
+                 state.frontend_mut().client_touch_frame_pending = true;
+@@ -711,10 +788,7 @@ pub(super) fn process_flutter_input_event(
+                 false
+             }
+         }
+-        InputEvent::TouchUp {
+-            event: touch_event, ..
+-        } => {
+-            let slot = i32::from(touch_event.slot());
++        TouchPhase::Up => {
+             state.frontend_mut().edge_swipe_candidates.remove(&slot);
+             let deck_contact = state.input_deck.screen_gestures.contains(slot);
+             if deck_contact {
+@@ -722,7 +796,7 @@ pub(super) fn process_flutter_input_event(
+                     state
+                         .input_deck
+                         .screen_gestures
+-                        .up(slot, false, touch_event.time().micros());
++                        .up(slot, false, event.time.micros());
+                 let consume = update.consume;
+                 let changed = super::super::input_deck::apply_screen_gesture_update(state, update);
+                 if consume {
+@@ -735,7 +809,7 @@ pub(super) fn process_flutter_input_event(
+                 state
+                     .frontend_mut()
+                     .touch_gestures
+-                    .up_at(slot, touch_event.time().micros())
++                    .up_at(slot, event.time.micros())
+             };
+             let gesture_consumed = gesture.consume;
+             let flush_clients = apply_touch_gesture_update(state, gesture);
+@@ -743,11 +817,11 @@ pub(super) fn process_flutter_input_event(
+                 return flush_clients;
+             }
+             if state.frontend().shell_touch_grab_slot == Some(slot) {
+-                return end_shell_touch_grab(state, touch_event.time());
++                return end_shell_touch_grab(state, event.time);
+             }
+             let flutter_target = state.frontend_mut().flutter_touch_slots.remove(&slot);
+             if flutter_target {
+-                state.flutter_input.handle(&event);
++                event.flutter_end(state);
+                 return false;
+             }
+             if state
+@@ -756,7 +830,7 @@ pub(super) fn process_flutter_input_event(
+                 .remove(&slot)
+                 .is_some()
+             {
+-                state.flutter_input.handle(&event);
++                event.flutter_end(state);
+             }
+             let client_target = state
+                 .frontend_mut()
+@@ -772,31 +846,16 @@ pub(super) fn process_flutter_input_event(
+                 touch.up(
+                     state,
+                     &UpEvent {
+-                        slot: touch_event.slot(),
++                        slot: event.slot,
+                         serial: SERIAL_COUNTER.next_serial(),
+-                        time: touch_event.time(),
++                        time: event.time,
+                     },
+                 );
+                 state.frontend_mut().client_touch_frame_pending = true;
+             }
+             client_target
+         }
+-        InputEvent::TouchFrame { .. }
+-            if std::mem::take(&mut state.frontend_mut().client_touch_frame_pending) =>
+-        {
+-            let touch = state
+-                .frontend()
+-                .seat
+-                .get_touch()
+-                .expect("seat has no touch");
+-            touch.frame(state);
+-            true
+-        }
+-        InputEvent::TouchFrame { .. } => false,
+-        InputEvent::TouchCancel {
+-            event: touch_event, ..
+-        } => {
+-            let slot = i32::from(touch_event.slot());
++        TouchPhase::Cancel => {
+             state.frontend_mut().edge_swipe_candidates.remove(&slot);
+             let deck_contact = state.input_deck.screen_gestures.contains(slot);
+             if deck_contact {
+@@ -804,7 +863,7 @@ pub(super) fn process_flutter_input_event(
+                     state
+                         .input_deck
+                         .screen_gestures
+-                        .up(slot, true, touch_event.time().micros());
++                        .up(slot, true, event.time.micros());
+                 let consume = update.consume;
+                 let changed = super::super::input_deck::apply_screen_gesture_update(state, update);
+                 if consume {
+@@ -817,7 +876,7 @@ pub(super) fn process_flutter_input_event(
+                 state
+                     .frontend_mut()
+                     .touch_gestures
+-                    .cancel_at(slot, touch_event.time().micros())
++                    .cancel_at(slot, event.time.micros())
+             };
+             let gesture_consumed = gesture.consume;
+             let flush_clients = apply_touch_gesture_update(state, gesture);
+@@ -825,11 +884,11 @@ pub(super) fn process_flutter_input_event(
+                 return flush_clients;
+             }
+             if state.frontend().shell_touch_grab_slot == Some(slot) {
+-                return end_shell_touch_grab(state, touch_event.time());
++                return end_shell_touch_grab(state, event.time);
+             }
+             let flutter_target = state.frontend_mut().flutter_touch_slots.remove(&slot);
+             if flutter_target {
+-                state.flutter_input.handle(&event);
++                event.flutter_end(state);
+                 false
+             } else {
+                 let observed = state
+@@ -838,7 +897,7 @@ pub(super) fn process_flutter_input_event(
+                     .remove(&slot)
+                     .is_some();
+                 if observed {
+-                    state.flutter_input.handle(&event);
++                    event.flutter_end(state);
+                 }
+                 let removed_route = state.frontend_mut().client_touch_routes.remove(&slot);
+                 if let Some(route) = removed_route {
+@@ -848,7 +907,7 @@ pub(super) fn process_flutter_input_event(
+                         .get_touch()
+                         .expect("seat has no touch");
+                     if let Some(widget_id) = route.widget_id {
+-                        let mut retire_slots = vec![touch_event.slot()];
++                        let mut retire_slots = vec![event.slot];
+                         let extra_slots: Vec<i32> = state
+                             .frontend()
+                             .client_touch_routes
+@@ -898,10 +957,65 @@ pub(super) fn process_flutter_input_event(
+                 }
+             }
+         }
+-        _ => false,
+     }
+ }
+ 
++fn frame_routed_touch(state:&mut RuntimeState) -> bool {
++    if std::mem::take(&mut state.frontend_mut().client_touch_frame_pending) {
++        let touch = state.frontend().seat.get_touch().expect("seat has no touch");
++        touch.frame(state);
++        true
++    } else {
++        false
++    }
++}
++
++/// Consume backend-authenticated host Wayland contacts, not libinput devices.
++/// Coordinates from the single host output are physical atlas pixels; the
++/// existing scene hit test works on logical desktop coordinates.
++#[cfg(feature = "host-presented")]
++pub(in super::super::super) fn process_host_touch(state: &mut RuntimeState, event: crate::host_present_transport::TouchEvent) {
++    use crate::host_present_transport::TouchKind;
++    if !(0..32).contains(&event.slot) || !event.x.is_finite() || !event.y.is_finite() {
++        return;
++    }
++    let phase = match event.kind {
++        TouchKind::Down => TouchPhase::Down,
++        TouchKind::Motion => TouchPhase::Motion,
++        TouchKind::Up => TouchPhase::Up,
++        TouchKind::Cancel => TouchPhase::Cancel,
++    };
++    let position = match phase {
++        TouchPhase::Down | TouchPhase::Motion => {
++            let frontend = state.frontend();
++            let Some(logical) = super::host_touch_geometry::logical_position(
++                (frontend.atlas_origin.x, frontend.atlas_origin.y),
++                frontend.atlas_scale,
++                (event.x, event.y),
++            ) else { return; };
++            Some(Point::from(logical))
++        }
++        _ => None,
++    };
++    // Host wl_touch milliseconds have an arbitrary origin and wrap at 32
++    // bits. Use the guest event-loop monotonic clock for native gesture and
++    // Wayland timestamps instead of manufacturing sampled Flutter timestamps.
++    let time = InputTime::now();
++    if let Some(position) = position && matches!(phase, TouchPhase::Down) {
++        let frontend = state.frontend_mut();
++        let output = frontend.output_id_at(position);
++        frontend.note_press_output(output);
++        frontend.note_phone_interaction(output);
++    }
++    route_touch(state, RoutedTouch {
++        phase, slot: Some(event.slot as u32).into(), time, position,
++        source: FlutterTouchSource::Host(event),
++    });
++    // The host transport delivers completed contacts, not libinput frames.
++    // Frame each delivered sample so the actual wl_touch receiver can act.
++    frame_routed_touch(state);
++}
++
+ pub(super) fn deliver_routed_flutter_pointer_motion(
+     state: &mut RuntimeState,
+     target: RoutedPointerTarget,
+diff --git a/compositor/src/bin/deniald/wayland_frontend/input/host_touch_geometry.rs b/compositor/src/bin/deniald/wayland_frontend/input/host_touch_geometry.rs
+new file mode 100644
+index 0000000..d331a9a
+--- /dev/null
++++ b/compositor/src/bin/deniald/wayland_frontend/input/host_touch_geometry.rs
+@@ -0,0 +1,41 @@
++//! Convert host physical pixels into the authoritative frontend atlas space.
++//!
++//! The existing ClientInputRoute then projects this point into its captured
++//! client surface. Do not clamp here: a captured touch may move outside its
++//! original region, and native Wayland touch preserves those deltas.
++
++pub(super) fn logical_position(
++    origin: (f64, f64),
++    scale: f64,
++    pixels: (f64, f64),
++) -> Option<(f64, f64)> {
++    if !scale.is_finite() || scale <= 0.0 {
++        return None;
++    }
++    let logical = (origin.0 + pixels.0 / scale, origin.1 + pixels.1 / scale);
++    (logical.0.is_finite() && logical.1.is_finite()).then_some(logical)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn maps_physical_touch_into_scaled_logical_atlas() {
++        assert_eq!(logical_position((0.0, 0.0), 2.25, (1080.0, 225.0)), Some((480.0, 100.0)));
++        assert_eq!(logical_position((-200.0, 20.0), 1.5, (300.0, 60.0)), Some((0.0, 60.0)));
++    }
++
++    #[test]
++    fn retains_drag_motion_outside_captured_surface() {
++        assert_eq!(logical_position((10.0, -3.0), 2.0, (-20.0, 1500.0)), Some((0.0, 747.0)));
++    }
++
++    #[test]
++    fn rejects_invalid_scale_and_unrepresentable_coordinates() {
++        assert_eq!(logical_position((0.0, 0.0), 0.0, (1.0, 1.0)), None);
++        assert_eq!(logical_position((0.0, 0.0), f64::NAN, (1.0, 1.0)), None);
++        assert_eq!(logical_position((0.0, 0.0), 1.0, (f64::INFINITY, 1.0)), None);
++        assert_eq!(logical_position((0.0, 0.0), f64::MIN_POSITIVE, (f64::MAX, 1.0)), None);
++    }
++}

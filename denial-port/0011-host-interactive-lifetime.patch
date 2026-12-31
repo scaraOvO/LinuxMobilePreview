@@ -1,0 +1,88 @@
+diff --git a/compositor/src/bin/deniald/host_session.rs b/compositor/src/bin/deniald/host_session.rs
+index 4884c260..7b180dc6 100644
+--- a/compositor/src/bin/deniald/host_session.rs
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -1,5 +1,5 @@
+-//! Opt-in, bounded upstream Flutter Shell host-presentation startup.
+-//! This is the first-frame bring-up path, not a complete nested session.
++//! Opt-in upstream Flutter Shell host-presentation startup.
++//! This is an interactive presentation preview, not a complete nested session.
+ //! No KMS device, libseat, GBM or dummy scanout is opened.
+ use super::*;
+ use crate::host_present_transport::Sink;
+@@ -9,6 +9,15 @@ use crate::host_presenter::{HostPresentationEvent, HostPresenter, Submit};
+ use denial_core::host_output::HostSurfaceGeometry;
+ use denial_core::topology::PixelSize;
+ 
++const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(60);
++
++fn host_deadline_elapsed(elapsed: Duration, completed: u64, duration: Option<Duration>) -> Result<bool, &'static str> {
++    if completed == 0 && elapsed >= FIRST_FRAME_LIMIT {
++        return Err("no genuine Flutter output was acknowledged before startup timeout");
++    }
++    Ok(duration.is_some_and(|limit| elapsed >= limit))
++}
++
+ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Error>> {
+     let display=display.into_string().map_err(|_|"host display must be UTF-8")?;
+     if display.is_empty() || options.xwayland || !options.wayland || options.start_locked {
+@@ -19,12 +28,15 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+         return Err("host first-frame preview requires the packaged AOT shell".into());
+     }
+     let limit=options.runtime_limit();
+-    // Fail closed rather than inadvertently offering an interactive session
+-    // before input, resize and scene/service plumbing have been integrated.
++    // Explicitly opt in to interactive presentation; other diagnostic
++    // invocations remain bounded. The Android stop button owns the process
++    // lifetime. This does not enable startup application launches.
++    let interactive=std::env::var("DENIALDROID_HOST_INTERACTIVE").as_deref()==Ok("1");
+     let (duration, frames)=match limit {
+-        RuntimeLimit::Frames(n)=>(Duration::from_secs(60),Some(n)),
+-        RuntimeLimit::Duration(d)=>(d.min(Duration::from_secs(60)),None),
+-        _=>return Err("host preview requires an explicit bounded --frames or --commit-seconds".into()),
++        RuntimeLimit::Frames(n)=>(Some(FIRST_FRAME_LIMIT),Some(n)),
++        RuntimeLimit::Duration(d)=>(Some(d.min(FIRST_FRAME_LIMIT)),None),
++        RuntimeLimit::UntilLogout if interactive=>(None,None),
++        _=>return Err("host preview requires a bounded limit or explicit interactive opt-in".into()),
+     };
+     let sink=Sink::open(Some(&display),1,720,1280)?;
+     let mut presenter=HostPresenter::new(sink);
+@@ -85,7 +97,7 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+         presenter.enable_touch()?;
+         let start=Instant::now();
+         let mut completed=0u64;
+-        while start.elapsed()<duration {
++        while !host_deadline_elapsed(start.elapsed(),completed,duration)? {
+             event_loop.dispatch(Some(Duration::ZERO), &mut state)?;
+             if state.flutter_channel_closed {return Err("Flutter runtime channel closed".into())}
+             // These are actual Flutter task/vsync/render events. The runtime
+@@ -103,8 +115,10 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+             for event in presenter.dispatch(&runtime,&host,Duration::ZERO)? {
+                 match event {
+                     HostPresentationEvent::Complete{current:true,..}=>{
+-                        completed+=1;
+-                        info!(completed,"official Flutter output acknowledged by host Wayland");
++                        completed=completed.saturating_add(1);
++                        if completed<=3 || completed%120==0 {
++                            info!(completed,"official Flutter output acknowledged by host Wayland");
++                        }
+                     },
+                     HostPresentationEvent::Complete{current:false,..}=>{},
+                     HostPresentationEvent::Geometry(next) if next==configured=>{},
+@@ -138,3 +152,16 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+     stop?;
+     Ok(())
+ }
++
++#[cfg(test)]
++mod lifetime_tests {
++    use super::*;
++    #[test]
++    fn interactive_has_startup_watchdog_but_no_fixed_runtime_limit() {
++        assert_eq!(host_deadline_elapsed(Duration::from_secs(30),0,None),Ok(false));
++        assert!(host_deadline_elapsed(Duration::from_secs(60),0,None).is_err());
++        assert_eq!(host_deadline_elapsed(Duration::from_secs(60),1,None),Ok(false));
++        assert_eq!(host_deadline_elapsed(Duration::from_secs(86400),1,None),Ok(false));
++        assert_eq!(host_deadline_elapsed(Duration::from_secs(5),1,Some(Duration::from_secs(5))),Ok(true));
++    }
++}

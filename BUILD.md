@@ -73,3 +73,60 @@ Rust 1.98.0、真实 native development libraries。已验证整 bin deniald
 Cargo check，尚未链接和运行 Android/Flutter。阶段 3 源文件不是 APK 的
 图形引擎，也不假称完成第三阶段。
 
+
+### 后续触控/scene 源码检查点的 guest 资产重建
+
+此源码检查点中 APK 版本号和已编译资产仍为 Dev3。要构建包含新功能的
+预览，先 checkout 精确 Denial upstream commit 66938f648fd7c24134a5d5785a2374ff64d99d9f，
+依次应用 `denial-port/0001` 到 `0007`（使用 verify-series.sh 校验）。
+准备真实 Debian 13 ARM64 GNU GCC 14 sysroot、依赖库及静态 Wayland/libffi
+ARM64 prefix，Rust 1.98 aarch64-unknown-linux-gnu target，然后：
+
+1. `CC=<GNU cross compiler> WAYLAND_PREFIX=<ARM64 static prefix> denial-port/presentation/build-gnu-sink.sh`
+   重建 ARM64 guest presentation .so。
+2. 按 `denial-port/build-host-session.sh` 的 SYSROOT / PRESENT_LIB_DIR /
+   CC_ARM64 / AR_ARM64 / TARGET 参数，交叉编译实际 patched upstream deniald。
+3. `STRIP_ARM64=<cross strip> denial-port/prepare-preview-asset.sh <new deniald ELF>`。
+   脚本核验 ARM64 GNU ELF 对齐、真实依赖、以及 binary/library 均支持新 touch ABI；
+   若仍混用了 Dev3 旧的预编译资产则拒绝。
+4. 正常 Android Studio Gradle 构建并签名。同 applicationId 的覆盖安装必须
+   使用原签名或合法签名沿袭链，否则请使用独立预览包并保留原安装数据。
+   不应为了更新直接卸载已有 Debian 环境。
+
+此检查点尚未构建包含触控/scene 新源码的 APK；先验证真实首帧与新输入链路，
+勿将主机协议/编译测试宣称为 Android 真机通过。
+
+### Dev4 修复
+应用 0001–0008 后重建。构建前 `:app:verifyPreviewPins` 自动比较 APK 安装脚本与正式 release lock，并验证所有三个包的哈希长度。独立宿主测试：
+```sh
+python3 denial-port/toolchain/test-install-pins.py
+python3 denial-port/toolchain/test-host-clock.py /path/to/patched/Denial
+```
+新预览包采用独立 applicationId `org.linuxmobile.preview`，旧 Dev3 不需要也不应卸载。
+
+#### Dev4 紧急包（保留 Dev3 宿主代码）
+若 Gradle 下载受阻，可用固定 SHA-256 的 Dev3 APK、已重建的 GNU 原生资产、AAPT2 重新编译真实资源及 manifest：
+```sh
+scripts/build-dev4-hotfix.sh DenialDroid-0.3.0-dev3-arm64.apk /path/to/sdk dev4-hotfix-unsigned.apk
+# 使用自己的独立预览签名密钥，通过 apksigner sign 签名。
+```
+本紧急包保留 Dev3 的原始 classes.dex 与全部 Android JNI，资源 ID 完全一致，
+只更新真正 GNU deniald、presentation 库与安装脚本，并用新 package ID 并行安装。
+Dev3 Kotlin 内仍显示旧预览文字且限时 30 秒；不是完整 Gradle 重编译。
+
+完整 Dev4 Android 工程的 minSdk 明确设为 31（Android 12），与原本的运行时检查和用户需求一致；无需忽略 NewApi Lint。紧急包为了保持既有 DEX 与 manifest 的兼容约束仍使用旧 API 24 安装声明（实际运行仍仅 Android 12+）。
+
+Dev5 完整工程在原有 8 个补丁上追加 0009-host-authorized-output-clock.patch，实际使 host timer 使用上游输出 broker 的授权与渲染事务。完整 Gradle assembleRelease/testReleaseUnitTest/lintRelease 已通过。用同一预览签名签名后可直接覆盖 Dev4 Hotfix。
+
+### Dev6 真机首帧与交互预览
+当前构建使用 0001–0011；Dev5 真机已有官方 Shell 首帧，Dev6 修复 Y 行序、Android 时区、独立日志和无固定运行时限。测试方向的真实上游核心测试 `denial-port/test-host-output.sh`、实际 GLES `denial-port/probe-host-gles.sh`、时限函数 `denial-port/toolchain/test-host-lifetime.py` 通过；实际 Android 客户端交互仍待真机验证。
+
+Dev7 新增 0012-host-app-launch-and-texture-updates.patch；Dev6 方向和手势真机反馈正常，窄控制中心发生重叠。Android 选择逻辑 DPI（Auto 480dp / Native / Compact 520dp）在正式输出创建前生效。同签名覆盖安装；安装 Settings/Kitty 为明确的单独控制菜单动作，原始 Settings 工件来自已签名上游包（验证 SHA-256），不覆盖不同的已有文件。
+
+### Dev8
+运行 `./graphics/build-android.sh /path/to/android-ndk-r28c` 重建链接 Android NDK EGL/GLES2 的宿主库，随后正常 Gradle 构建；guest deniald 和官方 AOT 资产保持 Dev7 的真实匹配版本。可在桌面 Linux 运行 `EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 python3 app/src/main/assets/guest-gpu-probe.py` 验证软件渲染器确实被拒绝（返回码 1），并在实际 Android Debian 上通过图形控制选择 Zink 实验模式。此测试不是硬件成功证据。
+
+Dev8 的完整 Android Gradle 工程仍是首选。云端构建缓存重置时，可以用 `scripts/build-direct-dev8.sh SDK NDK JARS OUTPUT.apk` 从完整当前 Java/Kotlin、真实 Android 资源、原生 C 代码重新编译，生成对齐后未签名 APK（不复用旧 DEX）。JARS 目录包含固定版本的 Kotlin compiler embeddable/stdlib/script-runtime/daemon embeddable 2.0.21、reflect 1.6.10、Trove4j 1.0.20200330、kotlinx-coroutines-core-jvm 1.6.4、JetBrains annotations 13.0、AndroidX annotation-jvm 1.9.0、Commons Compress 1.27.1 / IO 2.16.1 / Codec 1.17.1 / Lang3 3.16.0、JUnit 4.13.2 和 Hamcrest Core 1.3，均来自 Google Maven 或 Maven Central。构建运行 13 项 JVM 单元测试并验证实际原生 ARM64 ELF 与 release pins。用原测试签名升级已有 Dev7；密钥不在源码内。
+
+### Dev9
+Mesa KGSL 单独按 `scripts/build-mesa-kgsl.sh` 构建，依赖见 `docs/GPU-PORT.md` 和 `docs/mesa-arm64-cross.example.ini`。使用官方 Mesa 26.1.0 归档和 GNU ARM64 sysroot，不得误用 NDK Bionic 产物。运行 `scripts/package-mesa-kgsl.sh` 创建带实际 SHA256 的 APK assets。再应用完整 Denial patch series、更新交叉编译 guest ELF 及其哈希，并使用正常 Gradle 或 `scripts/build-direct-dev9.sh` 从完整源文件构建，签名前通过 13 项 JVM 测试。

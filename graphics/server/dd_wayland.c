@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "dd_wayland.h"
+#include "fast_pixels.h"
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
 #include "xdg-shell-server-protocol.h"
@@ -129,10 +130,11 @@ static int copy_buffer(struct ddw_surface *p,struct wl_resource *r){
         wl_resource_post_error(p->resource,WL_DISPLAY_ERROR_INVALID_OBJECT,"unsupported wl_shm layout");return -1;}
     size_t bytes=(size_t)w*h*4,old=p->pixels?(size_t)p->width*p->height*4:0;
     if(bytes>MAX_BUFFER_BYTES-(p->server->buffer_bytes-old)){wl_resource_post_no_memory(p->resource);return -1;}
-    uint8_t *next=malloc(bytes);if(!next){wl_resource_post_no_memory(p->resource);return -1;}
+    bool reuse=p->pixels&&old==bytes;
+    uint8_t *next=reuse?p->pixels:malloc(bytes);if(!next){wl_resource_post_no_memory(p->resource);return -1;}
     wl_shm_buffer_begin_access(b);const uint8_t *src=wl_shm_buffer_get_data(b);
-    for(int y=0;y<h;y++)for(int x=0;x<w;x++){uint32_t v;memcpy(&v,src+(size_t)y*stride+x*4,4);size_t n=((size_t)y*w+x)*4;next[n]=v>>16;next[n+1]=v>>8;next[n+2]=v;next[n+3]=format==WL_SHM_FORMAT_XRGB8888?255:v>>24;}
-    wl_shm_buffer_end_access(b);drop_pixels(p);p->pixels=next;p->width=w;p->height=h;p->server->buffer_bytes+=bytes;return 0;
+    for(int y=0;y<h;y++)dd_bgra_to_rgba(next+(size_t)y*w*4,src+(size_t)y*stride,(size_t)w,format==WL_SHM_FORMAT_XRGB8888);
+    wl_shm_buffer_end_access(b);if(!reuse){drop_pixels(p);p->pixels=next;p->server->buffer_bytes+=bytes;}p->width=w;p->height=h;return 0;
 }
 static uint32_t now_ms(void){struct timespec t={0};clock_gettime(CLOCK_MONOTONIC,&t);return (uint32_t)((uint64_t)t.tv_sec*1000+t.tv_nsec/1000000);}
 static void send_callbacks(struct ddw_surface *p){struct wl_resource *cb,*tmp;wl_resource_for_each_safe(cb,tmp,&p->callbacks){wl_callback_send_done(cb,now_ms());wl_resource_destroy(cb);}}
@@ -140,14 +142,16 @@ static void surface_commit(struct wl_client *c,struct wl_resource *res){
     (void)c;struct ddw_surface*p=wl_resource_get_user_data(res);struct ddw_server*s=p->server;struct ddw_role*r=p->role;
     if(!r||!r->top){if(p->pending_buffer)wl_resource_post_error(res,WL_DISPLAY_ERROR_INVALID_OBJECT,"surface lacks xdg_toplevel role");return;}
     if(!r->configured){if(p->pending_buffer){wl_resource_post_error(r->xdg,XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER,"initial commit must have no buffer");return;}configure(r);}
+    bool redraw=p->has_attach||p->scale!=p->pending_scale||p->transform!=p->pending_transform;
     if(p->has_attach){
         if(p->pending_buffer){if(!r->acked){wl_resource_post_error(r->xdg,XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER,"ack configure before attaching buffer");return;}if(copy_buffer(p,p->pending_buffer)<0)return;wl_buffer_send_release(p->pending_buffer);if(!p->mapped)surface_output(p,true);p->mapped=true;}
         else {if(p->mapped)surface_output(p,false);p->mapped=false;drop_pixels(p);if(s->focus==p)set_focus(s,NULL);r->configured=false;r->acked=false;}
         clear_pending(p);p->has_attach=false;
     }
     p->scale=p->pending_scale;p->transform=p->pending_transform;
-    if(p->mapped&&s->focus!=p)set_focus(s,p);
-    render(s);send_callbacks(p);
+    if(p->mapped&&s->focus!=p){set_focus(s,p);redraw=true;}
+    if(redraw)render(s);
+    send_callbacks(p);
 }
 static const struct wl_surface_interface surface_impl={.destroy=destroy_resource,.attach=surface_attach,.damage=surface_damage,.frame=surface_frame,.set_opaque_region=surface_region,.set_input_region=surface_region,.commit=surface_commit,.set_buffer_transform=surface_transform,.set_buffer_scale=surface_scale,.damage_buffer=surface_damage};
 static void region_rect(struct wl_client*c,struct wl_resource*r,int32_t x,int32_t y,int32_t w,int32_t h){(void)c;(void)r;(void)x;(void)y;(void)w;(void)h;}
@@ -319,8 +323,14 @@ static void send_touch(struct ddw_server*s,struct ddw_command*c){
 static void render(struct ddw_server*s){
     if(!s->frame||!s->cb)return;
     if(!s->focus){struct ddw_surface*p;wl_list_for_each(p,&s->surfaces,link)if(p->mapped){set_focus(s,p);break;}}
-    size_t n=(size_t)s->width*s->height;memset(s->frame,0,n*4);for(size_t i=0;i<n;i++)s->frame[i*4+3]=255;
-    struct ddw_surface*p=s->focus;if(p&&p->pixels&&p->mapped){int w=p->width,h=p->height,scale=p->scale,tr=p->transform;int dw=(tr&1?h:w)/scale,dh=(tr&1?w:h)/scale;
+    size_t n=(size_t)s->width*s->height;
+    struct ddw_surface*p=s->focus;
+    if(p&&p->mapped&&p->pixels&&p->scale==1&&p->transform==0&&p->width==s->width&&p->height==s->height){
+        dd_opaque_rgba(s->frame,p->pixels,n);
+        s->cb(s->ctx,s->width,s->height,s->width*4,s->frame);return;
+    }
+    dd_black_rgba(s->frame,n);
+    if(p&&p->pixels&&p->mapped){int w=p->width,h=p->height,scale=p->scale,tr=p->transform;int dw=(tr&1?h:w)/scale,dh=(tr&1?w:h)/scale;
         if(dw>s->width)dw=s->width;
         if(dh>s->height)dh=s->height;
         for(int y=0;y<dh;y++)for(int x=0;x<dw;x++){

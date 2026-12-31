@@ -1,0 +1,130 @@
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -8,6 +8,8 @@
+ #include <linux/dma-heap.h>
+ #include <poll.h>
+ #include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ 
+@@ -561,11 +563,20 @@
+       return false;
+    }
+ 
++   /* Backport of Mesa 26.2: the kernel echoes actual flags, and
++    * may silently strip unsupported IOCOHERENT rather than fail.
++    */
++   bool supported = (req_alloc.flags & flags) == flags;
++   if (getenv("DENIALDROID_WSI_TRACE_PROBE"))
++      fprintf(stderr, "DenialDroid WSI KGSL memory probe requested=0x%llx actual=0x%llx supported=%d\n",
++              (unsigned long long)flags, (unsigned long long)req_alloc.flags,
++              supported);
++
+    struct kgsl_gpumem_free_id req_free = { .id = req_alloc.id };
+ 
+    safe_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req_free);
+ 
+-   return true;
++   return supported;
+ }
+ 
+ static bool
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -160,6 +160,8 @@
+ 
+ 
+    bool sw;
++   /* A real GPU using CPU-present WSI must not assume CPU-cache coherence. */
++   bool forced_cpu_present;
+ 
+    /* Set to true if the implementation is ok with linear WSI images. */
+    bool wants_linear;
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -86,6 +86,7 @@
+    wsi->pdevice = pdevice;
+    wsi->supports_scanout = true;
+    wsi->sw = device_options->sw_device || (WSI_DEBUG & WSI_DEBUG_SW);
++   wsi->forced_cpu_present = wsi->sw && !device_options->sw_device;
+    wsi->wants_linear = (WSI_DEBUG & WSI_DEBUG_LINEAR) != 0;
+    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
+    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
+@@ -2493,8 +2494,12 @@
+       }
+ 
+       if (wsi->sw) {
+-         wsi->WaitForFences(vk_device_to_handle(dev),
++         VkResult waited = wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
++         if (waited != VK_SUCCESS) {
++            results[i] = waited;
++            continue;
++         }
+       }
+ 
+       const VkPresentRegionKHR *region = NULL;
+@@ -2684,11 +2689,38 @@
+ }
+ 
+ static uint32_t
++wsi_select_uncached_host_type(const VkPhysicalDeviceMemoryProperties *props,
++                              uint32_t type_bits)
++{
++   const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++   for (uint32_t t = 0; t < props->memoryTypeCount; t++) {
++      VkMemoryPropertyFlags flags = props->memoryTypes[t].propertyFlags;
++      if ((type_bits & (1u << t)) && (flags & required) == required &&
++          !(flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
++         return t;
++   }
++   return UINT32_MAX;
++}
++
++static uint32_t
+ wsi_select_host_memory_type(const struct wsi_device *wsi,
+                             uint32_t type_bits)
+ {
+    VkMemoryPropertyFlags req_props = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+-
++   if (wsi->forced_cpu_present) {
++      /* In the KGSL GPU readback path prefer uncached, actually coherent
++       * memory over a CPU cache the kernel may not synchronize. */
++      uint32_t t = wsi_select_uncached_host_type(&wsi->memory_props, type_bits);
++      if (t != UINT32_MAX) {
++         if (getenv("DENIALDROID_WSI_TRACE_PROBE"))
++            fprintf(stderr, "DenialDroid WSI selected uncached coherent host type=%u flags=0x%x\n",
++                    t, wsi->memory_props.memoryTypes[t].propertyFlags);
++         return t;
++      }
++      if (getenv("DENIALDROID_WSI_TRACE_PROBE"))
++         fprintf(stderr, "DenialDroid WSI no uncached coherent host type; using existing fallback\n");
++   }
+    if (wsi->sw)
+       req_props |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+ 
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -3216,6 +3216,19 @@
+       struct wsi_wl_image *image = &chain->images[image_index];
+       memcpy(image->shm_ptr, image->base.cpu_map,
+              image->base.row_pitches[0] * chain->extent.height);
++      /* Only the dedicated known-color test process enables this trace.
++       * Do not log ordinary application pixels. */
++      if (getenv("DENIALDROID_WSI_TRACE_PROBE") &&
++          chain->extent.width >= 2 && chain->extent.height >= 2 &&
++          image->base.row_pitches[0] >= (uint64_t)chain->extent.width * 4) {
++         const uint8_t *mapped = (const uint8_t *)image->base.cpu_map;
++         const uint8_t *pixel = mapped + (chain->extent.height / 2) *
++                  (uint64_t) image->base.row_pitches[0] +
++                  (chain->extent.width / 2) * 4;
++         fprintf(stderr, "DenialDroid WSI mapped probe pixel raw=%u,%u,%u,%u format=0x%x pitch=%u\n",
++                  pixel[0], pixel[1], pixel[2], pixel[3],
++                  (unsigned)chain->shm_format, (unsigned)image->base.row_pitches[0]);
++      }
+    }
+ 
+    VkResult ret = wsi_wl_swapchain_update_colorspace(chain);

@@ -25,11 +25,31 @@ pub struct Geometry {
     pub height: u32,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TouchKind { Down, Up, Motion, Cancel }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchEvent {
+    pub surface_generation:u64,
+    pub topology_epoch:u64,
+    pub kind:TouchKind,
+    pub slot:i32,
+    pub host_id:i32,
+    pub time_ms:u32,
+    pub x:f64,
+    pub y:f64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawTouchEvent {
+    surface_generation:u64,topology_epoch:u64,
+    kind:u32,slot:i32,host_id:i32,time_ms:u32,x:f64,y:f64,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
     Configured(Geometry),
     /// A genuine Wayland frame callback, not scanout timing or display proof.
     FrameReady { id: FrameId, host_callback_ms: u32 },
     BufferRetired(FrameId),
+    Touch(TouchEvent),
     Closed,
 }
 #[repr(C)] struct RawSink { _private: [u8; 0] }
@@ -46,6 +66,7 @@ unsafe extern "C" {
     fn dwp_dispatch(s: *mut RawSink, timeout: c_int) -> c_int;
     fn dwp_submit(s: *mut RawSink, id: FrameId, pixels: *const u8, w: c_int, h: c_int, stride: usize) -> c_int;
     fn dwp_close(s: *mut RawSink);
+    fn dwp_enable_touch(s:*mut RawSink, cb:unsafe extern "C" fn(*mut c_void, RawTouchEvent), ctx:*mut c_void)->c_int;
 }
 #[derive(Default)]
 struct Context { events: VecDeque<Event>, overflow: bool }
@@ -73,6 +94,20 @@ unsafe extern "C" fn retired(ctx:*mut c_void,id:FrameId) {
 unsafe extern "C" fn closed(ctx:*mut c_void) {
     // SAFETY: same stable callback context as configured().
     unsafe {&mut *ctx.cast::<Context>()}.push(Event::Closed);
+}
+unsafe extern "C" fn touch(ctx:*mut c_void,e:RawTouchEvent) {
+    // SAFETY: the sink and opt-in touch callback share the stable owner-thread
+    // Context; the C event is copied by value and contains no borrowed data.
+    let ctx=unsafe {&mut *ctx.cast::<Context>()};
+    let kind=match e.kind {
+        0=>TouchKind::Down,1=>TouchKind::Up,2=>TouchKind::Motion,3=>TouchKind::Cancel,
+        _=>{ctx.overflow=true;return}
+    };
+    if !(0..32).contains(&e.slot)||!e.x.is_finite()||!e.y.is_finite()||e.surface_generation==0||e.topology_epoch==0 {
+        ctx.overflow=true;return
+    }
+    ctx.push(Event::Touch(TouchEvent{surface_generation:e.surface_generation,topology_epoch:e.topology_epoch,
+        kind,slot:e.slot,host_id:e.host_id,time_ms:e.time_ms,x:e.x,y:e.y}));
 }
 fn callbacks()->Callbacks { Callbacks{geometry:configured,ready,retired,closed} }
 /// !Send and !Sync: drive this handle only from the Denial event-loop owner.
@@ -119,6 +154,13 @@ impl Sink {
         // borrowed until dwp_submit returns. C makes a private copy.
         let result=unsafe{dwp_submit(self.raw.as_ptr(),id,rgba.as_ptr(),width as i32,height as i32,stride)};
         if result==0 {Ok(())}else{Err(io::Error::last_os_error())}
+    }
+    /// Request actual host wl_seat touch events; old output-only clients
+    /// retain their original C ABI and never bind the seat.
+    pub fn enable_touch(&mut self)->io::Result<()>{
+        // SAFETY: the stable Box outlives the live C sink.
+        let rc=unsafe{dwp_enable_touch(self.raw.as_ptr(),touch,(&mut *self.context as *mut Context).cast())};
+        if rc==0 {Ok(())}else{Err(io::Error::last_os_error())}
     }
     pub fn event(&mut self)->Option<Event>{self.context.events.pop_front()}
 }

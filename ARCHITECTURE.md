@@ -107,3 +107,9 @@ ICU 清单哈希不一致，当前严格校验拒绝激活，不篡改校验或�
 安装 Debian ca-certificates 的信任来源，保留 archive Signed-By、TLS 与
 Valid-Until/日期检查。清理旧签名索引，禁止缓存更新，必要时尝试备用官方
 ftp.debian.org / security.debian.org，不自动覆盖自定义源。
+
+### Dev8 双层 GPU 路径
+
+Android Surface 的输出线程独立使用 EGL/GLES2，将现有真实 RGBA SHM 缓冲上传至纹理并绘制到 Android Window Surface。线程持有 ANativeWindow 引用、按 Surface epoch 释放旧 EGL context/Surface，保留原始 CPU SHM 复制回退。实际 glGetString(GL_RENDERER) 与成功 eglSwapBuffers 是宿主证据；SHM 跨进程拷贝与 Linux 端 GPU 渲染是两件事。仍非 DMA-BUF/零复制。
+
+Debian 端使用独立进程的 ctypes EGL/GLES 检测脚本进行 4×4 pbuffer clear/readback，拒绝已知软件渲染器和无法识别的驱动。实验 Zink 路径只有检查成功才尝试启动真实 deniald；非零退出自动软件回退，用户主动停止不重启。该路径不夹带其他应用的驱动、不跨 Bionic/glibc 加载库、不改变 SELinux、不给 guest Root。Android 设备实际 /dev/kgsl-3d0 访问与 ioctl、Mesa ICD/WSI 兼容性仍需真机验证。下一步针对 Adreno 650 交叉编译原生 glibc Mesa Turnip/KGSL + Zink，保持独立目录及精确版本，不覆盖 Debian 系统库。参考 Mesa 官方 [Turnip 文档](https://docs.mesa3d.org/drivers/freedreno.html) 和 [Android 构建文档](https://docs.mesa3d.org/android)；Android NDK 二进制不能直接作为 glibc 来宾 ICD。

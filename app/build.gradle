@@ -7,14 +7,15 @@ android {
     compileSdk 35
     buildToolsVersion "35.0.0"
     defaultConfig {
-        applicationId 'org.denialdroid.app'
-        minSdk 24
+        // Separate preview ID: never replace Dev3 or erase its existing data.
+        applicationId 'org.linuxmobile.preview'
+        minSdk 31
         // Android 10+ disallows exec of writable app-home files for apps
         // targeting API 29+. This sideload-only MVP deliberately targets 28
         // and checks Android 12+ at runtime. See ARCHITECTURE.md.
         targetSdk 28
-        versionCode 7
-        versionName '0.3.0-dev2'
+        versionCode 21
+        versionName '0.4.0-beta1'
         ndk { abiFilters 'arm64-v8a' }
     }
     buildTypes {
@@ -45,3 +46,22 @@ dependencies {
     implementation 'org.apache.commons:commons-compress:1.27.1'
     testImplementation 'junit:junit:4.13.2'
 }
+
+// Keep the Android installer in sync with authenticated, pinned release metadata.
+tasks.register('verifyPreviewPins') {
+    inputs.file(file('src/main/assets/install-denial-preview.sh'))
+    inputs.file(rootProject.file('denial-port/toolchain/release-lock.json'))
+    doLast {
+        def lock = new groovy.json.JsonSlurper().parse(rootProject.file('denial-port/toolchain/release-lock.json'))
+        def script = file('src/main/assets/install-denial-preview.sh').text
+        def entries = (lock.assets + [lock.icu_alternate])
+        def hashes = [:]
+        (script =~ /(?m)^fetch (\S+) ([0-9a-f]+)$/).each { match -> hashes[match[1]] = match[2] }
+        assert hashes.size() == 3 : "Unexpected preview installer release asset count"
+        entries.each { asset ->
+            assert asset.sha256 ==~ /[0-9a-f]{64}/ : "Malformed release hash for ${asset.file}"
+            assert hashes[asset.file] == asset.sha256 : "Preview installer pin mismatch for ${asset.file}"
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn tasks.named('verifyPreviewPins') }

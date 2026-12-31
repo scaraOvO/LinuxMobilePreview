@@ -1,0 +1,222 @@
+diff --git a/compositor/src/bin/deniald/flutter_runtime/engine_session.rs b/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
+index 7061093a..c45604b9 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
+@@ -8,9 +8,38 @@ use super::*;
+ pub(super) struct HostTimedVsyncClock {
+     next_tick: Instant,
+     sequence: u64,
++    pending_textures: BTreeSet<i64>,
++    in_flight: Option<(u64,BTreeSet<i64>)>,
+ }
+ impl HostTimedVsyncClock {
+-    fn new(now: Instant) -> Self { Self { next_tick: now, sequence: 0 } }
++    fn new(now: Instant) -> Self {
++        Self { next_tick: now, sequence: 0, pending_textures: BTreeSet::new(), in_flight: None }
++    }
++
++    fn stage_textures(&mut self, textures: impl IntoIterator<Item=i64>) {
++        self.pending_textures.extend(textures);
++    }
++
++    // The slot became available without a matching complete/no-op event.
++    // Re-stage the old changes instead of dropping dirty client content.
++    fn retry_unacknowledged(&mut self) {
++        if let Some((_,mut previous))=self.in_flight.take() {
++            self.pending_textures.append(&mut previous);
++        }
++    }
++
++    fn begin_textures(&mut self, serial:u64)->Vec<i64> {
++        let textures=std::mem::take(&mut self.pending_textures);
++        let ids=textures.iter().copied().collect();
++        self.in_flight=Some((serial,textures));
++        ids
++    }
++
++    fn complete_textures(&mut self, serial:u64) {
++        if self.in_flight.as_ref().is_some_and(|(pending,_)| *pending==serial) {
++            self.in_flight=None;
++        }
++    }
+ 
+     fn next_request(
+         &mut self,
+@@ -773,20 +802,42 @@ impl FlutterRuntime {
+         let (requested, available) = self.with_frame_readiness(|pending, available| {
+             (pending.flutter_requested, available(output))
+         });
++        let updates = if self.has_output_updates() { self.take_output_updates() } else { BTreeMap::new() };
+         let clock = self.host_timed_vsync.as_mut().expect("host clock enabled");
+-        let Some(mut request) = clock.next_request(now, self.frame_interval, output, requested, available)? else {
++        // There is exactly one configured host output. Stage actual upstream
++        // client texture update IDs, preserving them through backpressure.
++        for (id,textures) in updates {
++            if id==output {
++                clock.stage_textures(textures);
++            }
++        }
++        if available {
++            clock.retry_unacknowledged();
++        }
++        let wanted=requested||!clock.pending_textures.is_empty();
++        let Some(mut request) = clock.next_request(now, self.frame_interval, output, wanted, available)? else {
+             return Ok(())
+         };
+         let sequence = request.tick.sequence;
++        let textures=clock.begin_textures(sequence);
+         let result = self.render_authorized_outputs(
+-            std::slice::from_mut(&mut request), std::iter::empty::<i64>(), Some(output),
++            std::slice::from_mut(&mut request), textures.into_iter(), requested.then_some(output),
+         )?;
++        if result==FrameAction::Skip {
++            self.host_timed_vsync.as_mut().expect("host clock enabled").retry_unacknowledged();
++        }
+         if sequence <= 3 || sequence % 120 == 0 {
+             info!(sequence, ?result, "host timer dispatched genuine Flutter output authorization");
+         }
+         Ok(())
+     }
+ 
++    pub(crate) fn complete_host_texture_render(&mut self, serial:u64) {
++        if let Some(clock)=self.host_timed_vsync.as_mut() {
++            clock.complete_textures(serial);
++        }
++    }
++
+     pub fn enable_kms_frame_clock(&mut self) {
+         self.kms_frame_clock_enabled = true;
+     }
+diff --git a/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs b/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
+index 4aefe7a7..6ed743bf 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
+@@ -197,3 +197,21 @@ fn host_timer_issues_real_authorization_only_for_available_pending_target() {
+     let next = clock.next_request(t+interval, interval, output, true, true).unwrap().unwrap();
+     assert_eq!(next.dirty_serial, 2);
+ }
++
++#[test]
++fn host_texture_queue_retries_and_keeps_newer_updates() {
++    let mut clock=HostTimedVsyncClock::new(Instant::now());
++    clock.stage_textures([10,11]);
++    assert_eq!(clock.begin_textures(1),vec![10,11]);
++    clock.stage_textures([11,12]);
++    clock.complete_textures(1);
++    assert_eq!(clock.begin_textures(2),vec![11,12]);
++    clock.stage_textures([13]);
++    clock.retry_unacknowledged();
++    assert_eq!(clock.begin_textures(3),vec![11,12,13]);
++    clock.complete_textures(2); // old completion cannot clear frame 3
++    clock.retry_unacknowledged();
++    assert_eq!(clock.begin_textures(4),vec![11,12,13]);
++    clock.complete_textures(4);
++    assert!(clock.begin_textures(5).is_empty());
++}
+diff --git a/compositor/src/bin/deniald/flutter_runtime/system_command.rs b/compositor/src/bin/deniald/flutter_runtime/system_command.rs
+index 6537408f..bccff34f 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/system_command.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/system_command.rs
+@@ -1084,6 +1084,21 @@ fn application_command(
+     for variable in APPLICATION_ENVIRONMENT_REMOVALS {
+         command.env_remove(variable);
+     }
++    if std::env::var("DENIALDROID_HOST_APP_LAUNCH").as_deref()==Ok("1") {
++        // Only the compositor's offscreen EGL is surfaceless. A launched
++        // guest app must select the genuine Wayland display, not inherit
++        // the compositor's pbuffer platform. Preserve software rendering.
++        command.env_remove("EGL_PLATFORM");
++        command.env_remove("DENIALDROID_HOST_DISPLAY");
++        command.env_remove("DENIALDROID_HOST_INTERACTIVE");
++        command.env_remove("DENIALDROID_HOST_APP_LAUNCH");
++        if std::env::var_os("LD_LIBRARY_PATH").as_deref()==Some(OsStr::new("/run/denialdroid")) {
++            command.env_remove("LD_LIBRARY_PATH");
++        }
++        // Developer preview only: expose genuine child errors in the
++        // private Android log rather than silently failing a launch.
++        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
++    }
+     if strip_internal_mesa_shader_cache {
+         // denial-session redirected Mesa's shader cache to an unencrypted
+         // compositor cache directory for deniald. Keep launched user apps on
+diff --git a/compositor/src/bin/deniald/host_session.rs b/compositor/src/bin/deniald/host_session.rs
+index 7b180dc6..e7e7cc55 100644
+--- a/compositor/src/bin/deniald/host_session.rs
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -32,6 +32,7 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+     // invocations remain bounded. The Android stop button owns the process
+     // lifetime. This does not enable startup application launches.
+     let interactive=std::env::var("DENIALDROID_HOST_INTERACTIVE").as_deref()==Ok("1");
++    let app_launch=interactive && std::env::var("DENIALDROID_HOST_APP_LAUNCH").as_deref()==Ok("1");
+     let (duration, frames)=match limit {
+         RuntimeLimit::Frames(n)=>(Some(FIRST_FRAME_LIMIT),Some(n)),
+         RuntimeLimit::Duration(d)=>(Some(d.min(FIRST_FRAME_LIMIT)),None),
+@@ -97,6 +98,9 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+         presenter.enable_touch()?;
+         let start=Instant::now();
+         let mut completed=0u64;
++        let mut client_tick_sequence=0u64;
++        let mut next_client_tick=start;
++        let nominal=Duration::from_nanos(1_000_000_000_000u64/refresh_millihz.max(1) as u64);
+         while !host_deadline_elapsed(start.elapsed(),completed,duration)? {
+             event_loop.dispatch(Some(Duration::ZERO), &mut state)?;
+             if state.flutter_channel_closed {return Err("Flutter runtime channel closed".into())}
+@@ -109,12 +113,21 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+             // client is mapped: the initial empty publication establishes
+             // Flutter's authoritative window list. Do not invent a KMS
+             // OutputControlPublisher for this software preview.
+-            flutter_settings_sync::synchronize_flutter_window_commands(&mut runtime,&mut state)?;
++            if app_launch && completed>0 {
++                // Upstream's real application dispatcher handles only queued
++                // shell actions/launches (respecting the session lock). Do not
++                // run any automatic desktop startup programs in this preview.
++                flutter_settings_sync::synchronize_flutter_window_management(&mut runtime,&mut state)?;
++                flutter_settings_sync::synchronize_settings(&mut runtime,&mut state)?;
++            } else {
++                flutter_settings_sync::synchronize_flutter_window_commands(&mut runtime,&mut state)?;
++            }
+             flutter_scene_sync::synchronize_flutter_scene(None,&mut runtime,&mut state)?;
+             flutter_scene_sync::synchronize_flutter_input_layout(&mut runtime,&mut state)?;
+             for event in presenter.dispatch(&runtime,&host,Duration::ZERO)? {
+                 match event {
+-                    HostPresentationEvent::Complete{current:true,..}=>{
++                    HostPresentationEvent::Complete{frame,current:true,..}=>{
++                        runtime.complete_host_texture_render(frame.request.dirty_serial);
+                         completed=completed.saturating_add(1);
+                         if completed<=3 || completed%120==0 {
+                             info!(completed,"official Flutter output acknowledged by host Wayland");
+@@ -130,8 +143,32 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+             runtime.process_input_batch(&mut state.flutter_input)?;
+             if frames.is_some_and(|n|completed>=n){return Ok(())}
+             while matches!(presenter.submit_next(&mut runtime,&host)?,Submit::Submitted) {}
+-            runtime.take_noop_renders(|_,_|{});
+-            runtime.dispatch_host_timed_vsync(Instant::now(),output)?;
++            let mut noops=Vec::new();
++            runtime.take_noop_renders(|_,serial|noops.push(serial));
++            for serial in noops {runtime.complete_host_texture_render(serial);}
++            let now=Instant::now();
++            runtime.dispatch_host_timed_vsync(now,output)?;
++            // Linux clients need a real Wayland frame callback to submit
++            // continuously. The nominal timer is only a frame grant, not
++            // a hardware presentation timestamp or KMS page-flip claim.
++            if app_launch && now>=next_client_tick && state.frontend().wants_frame_ticks() {
++                client_tick_sequence=client_tick_sequence.saturating_add(1);
++                let tick=crate::frame_scheduler::FrameTick {
++                    output, sequence:client_tick_sequence, nominal_interval:nominal,
++                    effective_interval:nominal, interval:nominal,
++                    render_deadline:now, presentation_target:now+nominal,
++                };
++                state.frontend_mut().frame_tick(tick,None,false)?;
++                next_client_tick=now+nominal;
++            }
++            if app_launch && runtime.take_logout_requested() {
++                info!("official shell requested logout");
++                return Ok(());
++            }
++            if app_launch && runtime.take_restart_requested() {
++                info!("official shell requested restart; stop preview for manual restart");
++                return Ok(());
++            }
+             state.frontend_mut().display_handle.flush_clients()?;
+             // Readiness comes from actual events; bound the initial polling
+             // interval without spinning or blocking the Flutter task runner.

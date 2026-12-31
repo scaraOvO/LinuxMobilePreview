@@ -48,7 +48,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
     private var compatible=false
 
     private fun dp(v:Int)=(v*resources.displayMetrics.density+0.5f).toInt()
-    private fun label(text:String,size:Float,color:Int=Color.WHITE):TextView =
+    private fun label(text:String,size:Float,color:Int=Color.rgb(28,42,50)):TextView =
         TextView(this).apply { this.text=text;textSize=size;setTextColor(color);setPadding(dp(4),dp(4),dp(4),dp(4)) }
     private fun button(text:String,action:()->Unit):Button=Button(this).apply { this.text=text;isAllCaps=false;setOnClickListener{action()} }
     private fun row(vararg items:View):LinearLayout=LinearLayout(this).apply {
@@ -68,7 +68,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         val report=error.stackTraceToString()
         val text=TextView(this).apply{
             text="DenialDroid 启动失败\n\nAndroid API ${Build.VERSION.SDK_INT}; ABI ${Build.SUPPORTED_ABIS.joinToString()}\n\n$report"
-            setTextColor(Color.WHITE);textSize=12f;setTextIsSelectable(true);setPadding(dp(12),dp(12),dp(12),dp(12))
+            setTextColor(Color.rgb(28,42,50));textSize=12f;setTextIsSelectable(true);setPadding(dp(12),dp(12),dp(12),dp(12))
         }
         setContentView(ScrollView(this).apply{addView(text)})
     }
@@ -78,26 +78,30 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         compatible=Build.VERSION.SDK_INT>=31 && Build.SUPPORTED_ABIS.contains("arm64-v8a")
         val layout=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(13,20,32));setPadding(dp(8),dp(8),dp(8),dp(4))
+            setBackgroundColor(Color.rgb(244,246,250));setPadding(dp(8),dp(8),dp(8),dp(4))
         }
-        val title=row(label("DenialDroid",24f,Color.rgb(129,214,190)),button("关于 / 日志"){ showInfo() })
+        val title=row(label("Linux Mobile",24f,Color.rgb(34,75,74)),button("关于 / 日志"){ showInfo() })
         layout.addView(title)
         status=label("初始化…",15f);layout.addView(status)
-        detail=label("阶段 3 开发版 · 实际可用部分：Debian + Wayland 实验",12f,Color.rgb(180,187,202));layout.addView(detail)
+        detail=label("Debian ARM64 · 官方 Mobile Shell",12f,Color.rgb(88,104,112));layout.addView(detail)
         progress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { max=100;visibility=View.GONE }
         layout.addView(progress,LinearLayout.LayoutParams(-1,dp(6)))
         startUser=button("用户终端"){launch(false)}
         startRoot=button("管理员终端"){launch(true)}
         stop=button("停止 / 取消"){stopWork()}
-        layout.addView(row(startUser,startRoot,stop))
+        layout.addView(row(startUser,stop,button("高级"){showAdvanced()}))
         setup=button("安装 / 修复环境"){installOrSetup()}
         check=button("实际运行自检"){diagnose()}
         select=button("导入 RootFS"){chooseArchive()}
-        layout.addView(row(setup,check,select))
-        graphics=button("Wayland 图形测试（实验）"){
+        layout.addView(row(setup,select))
+        graphics=button("启动桌面"){
             if(worker==null&&session==null&&fs.ready)startActivity(Intent(this,org.denialdroid.app.graphics.GraphicsActivity::class.java))
         }
-        layout.addView(graphics)
+        graphics.setTextColor(Color.WHITE)
+        graphics.backgroundTintList=android.content.res.ColorStateList.valueOf(Color.rgb(38,103,98))
+        graphics.textSize=18f
+        layout.addView(graphics,LinearLayout.LayoutParams(-1,dp(58)).apply{topMargin=dp(8);bottomMargin=dp(5)})
+        layout.addView(button("文件交换"){startActivity(Intent(this,SharedFilesActivity::class.java))})
         keys=row(
             button("Esc"){session?.write("\u001b")},
             button("Ctrl"){ctrl=!ctrl;append(if(ctrl)"Ctrl 已锁定，下次按键生效" else "Ctrl 已释放")},
@@ -107,7 +111,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
             button("键盘"){keyboard()}
         ).apply{visibility=View.GONE}
         layout.addView(keys)
-        logView=label("Linux 进程输出与安装记录。",12f,Color.rgb(200,210,224)).apply {
+        logView=label("Linux 进程输出与安装记录。",12f,Color.rgb(52,67,75)).apply {
             typeface=android.graphics.Typeface.MONOSPACE;setTextIsSelectable(true)
         }
         logScroll=ScrollView(this).apply { isFillViewport=true;addView(logView) }
@@ -158,7 +162,7 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
             fs.ready -> "Debian 已解包 · 基础工具待安装或修复"
             else -> "等待安装 Debian 13 ARM64"
         }
-        detail.text="Denial 后端源码移植中 · GPU/Mobile Shell 尚未接入 · 可用存储 ${fs.base.usableSpace/1024/1024} MiB"
+        detail.text="Denial Mobile · Debian 13 ARM64 · 可用存储 ${fs.base.usableSpace/1024/1024} MiB"
         controls()
     }
     private fun controls(){
@@ -254,11 +258,27 @@ class MainActivity : Activity(), TerminalSessionClient, TerminalViewClient {
         terminal.requestFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(terminal,InputMethodManager.SHOW_IMPLICIT)
     }
+    private fun showAdvanced(){
+        AlertDialog.Builder(this).setTitle("高级管理")
+            .setItems(arrayOf("管理员终端","环境自检","关于 / 日志")){_,which->
+                when(which){0->if(startRoot.isEnabled)launch(true);1->if(check.isEnabled)diagnose();2->showInfo()}
+            }.setNegativeButton("取消",null).show()
+    }
     private fun showInfo(){
         AlertDialog.Builder(this)
-            .setTitle("DenialDroid 0.3.0 Dev2")
-            .setMessage("当前 APK 提供真实 Debian ARM64 与 Wayland 图形实验。上游 Denial frontend 正在源码移植，官方 Mobile Shell 和 GPU 加速尚未接入。\n\nPRoot 并非额外安全沙箱；仅安装可信 Linux 包。\n\n日志可从管理页复制。如网络下载失败，可导入固定 SHA-256 RootFS。")
-            .setPositiveButton("复制日志"){_,_->copy(textLog.toString())}.setNegativeButton("关闭",null).show()
+            .setTitle("Linux Mobile Preview 0.4.0 Beta 1")
+            .setMessage("非官方移植：真实 Debian 13 ARM64、Denial Mobile Shell。Dev15 真机通过 Adreno 650 GPU 至 Wayland 的双颜色像素验证；部分应用仍存在兼容性问题。\n\nPRoot 并非额外安全沙箱；仅安装可信 Linux 包。\n\n日志可从管理页复制。如网络下载失败，可导入固定 SHA-256 RootFS。")
+            .setPositiveButton("复制日志"){_,_->copy(textLog.toString())}
+            .setNeutralButton("崩溃诊断"){_,_->showCrashReport()}
+            .setNegativeButton("关闭",null).show()
+    }
+    private fun showCrashReport(){
+        val report=CrashReports.summary(this)
+        val view=TextView(this).apply{text=report;setTextIsSelectable(true);textSize=12f;setPadding(dp(12),dp(8),dp(12),dp(8))}
+        AlertDialog.Builder(this).setTitle("崩溃诊断（仅本机）")
+            .setView(ScrollView(this).apply{addView(view)})
+            .setPositiveButton("复制"){_,_->copy(report)}
+            .setNegativeButton("关闭",null).show()
     }
     private fun copy(text:String) {
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("DenialDroid",text))

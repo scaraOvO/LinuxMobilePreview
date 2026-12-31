@@ -2,11 +2,13 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <application
-        android:label="DenialDroid"
+        android:name=".PreviewApplication"
+        android:label="Linux Mobile Preview"
         android:theme="@style/AppTheme"
         android:allowBackup="false"
         android:usesCleartextTraffic="false"
         android:extractNativeLibs="true">
+        <activity android:name=".SharedFilesActivity" android:exported="false"/>
         <activity android:name=".graphics.GraphicsActivity" android:exported="false" android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode" android:windowSoftInputMode="adjustResize"/>
         <activity android:name=".MainActivity" android:exported="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode"

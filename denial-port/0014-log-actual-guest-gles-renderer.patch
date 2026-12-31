@@ -1,0 +1,37 @@
+diff --git a/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs b/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
+index 6e47c9f..754ab38 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
+@@ -419,6 +419,32 @@ impl FlutterGlHandler {
+             let gl = GlApi::load()?;
+             let _ = gl_slot.set(gl);
+             if let Some(surface_generation) = host_surface {
++                // This is the actual Flutter raster context allocating its
++                // backing FBOs, not the Android Surface or a separate GPU
++                // probe. Query only while it is current on this owner thread.
++                if raw_render.is_current() {
++                    let gl_query = gl::Gles2::load_with(|name| unsafe { get_proc_address(name) });
++                    if gl_query.GetString.is_loaded() {
++                        let get = |what| {
++                            // SAFETY: the current context owns these
++                            // NUL-terminated driver strings.
++                            let value = unsafe { gl_query.GetString(what) };
++                            if value.is_null() {
++                                String::from("(unavailable)")
++                            } else {
++                                unsafe { CStr::from_ptr(value.cast()) }.to_string_lossy().into_owned()
++                            }
++                        };
++                        let renderer = get(gl::RENDERER);
++                        let vendor = get(gl::VENDOR);
++                        let version = get(gl::VERSION);
++                        info!(%renderer, %vendor, %version, "Denial actual guest GLES raster renderer");
++                    } else {
++                        warn!("Denial actual guest GLES glGetString unavailable");
++                    }
++                } else {
++                    warn!("Denial guest renderer identity unavailable: raster context not current");
++                }
+                 match HostReadbackApi::load() {
+                     Ok(api) => host_readback = Some((surface_generation, api)),
+                     Err(error) => { raw_render.unbind()?; return Err(error); }

@@ -1,0 +1,102 @@
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -3016,6 +3016,8 @@
+                           int h, int stride, char *data, void *loaderPrivate)
+ {
+    struct dri2_egl_surface *dri2_surf = loaderPrivate;
++   if (getenv("DENIALDROID_GPU_SHM") && !dri2_surf->wl_win)
++      return;
+    /* clamp to surface size */
+    w = MIN2(w, dri2_surf->base.Width);
+    h = MIN2(h, dri2_surf->base.Height);
+@@ -3282,6 +3284,10 @@
+ EGLBoolean
+ dri2_initialize_wayland(_EGLDisplay *disp)
+ {
++   /* Rootless Wayland has no render node or dma-buf import. Use the
++    * SHM loader, but select Zink explicitly in the Gallium frontend. */
++   if (disp->Options.Zink && getenv("DENIALDROID_GPU_SHM"))
++      disp->Options.ForceSoftware = EGL_TRUE;
+    if (disp->Options.ForceSoftware)
+       return dri2_initialize_wayland_swrast(disp);
+    else
+--- a/src/gallium/frontends/dri/drisw.c
++++ b/src/gallium/frontends/dri/drisw.c
+@@ -26,6 +26,8 @@
+  *
+  **************************************************************************/
+ 
++#include <stdio.h>
++#include <stdlib.h>
+ #include "mesa_interface.h"
+ #include "git_sha1.h"
+ #include "util/format/u_format.h"
+@@ -196,6 +198,31 @@
+    if (screen->swrast_no_present)
+       return;
+ 
++   if (screen->dev->type == PIPE_LOADER_DEVICE_PLATFORM &&
++       getenv("DENIALDROID_GPU_SHM")) {
++      /* Zink's flush_frontbuffer handles Vulkan swapchains only. These
++       * are ordinary GPU render targets, so synchronously map real pixels
++       * and submit them via the existing Wayland SHM loader. */
++      struct pipe_transfer *transfer = NULL;
++      void *pixels = pipe_texture_map(pipe, ptex, 0, 0, PIPE_MAP_READ,
++                                      0, 0, ptex->width0, ptex->height0,
++                                      &transfer);
++      if (!pixels) {
++         fprintf(stderr, "DenialDroid GPU SHM texture readback failed\n");
++         return;
++      }
++      if (getenv("DENIALDROID_WSI_TRACE_PROBE") &&
++          util_format_get_blocksize(ptex->format) == 4) {
++         const uint8_t *v = (const uint8_t *)pixels +
++            (ptex->height0 / 2) * (size_t)transfer->stride + (ptex->width0 / 2) * 4;
++         fprintf(stderr, "DenialDroid GPU SHM mapped probe raw=%u,%u,%u,%u stride=%u\n",
++                 v[0], v[1], v[2], v[3], transfer->stride);
++      }
++      put_image2(drawable, pixels, 0, 0, ptex->width0, ptex->height0,
++                 transfer->stride);
++      pipe_texture_unmap(pipe, transfer);
++      return;
++   }
+    screen->base.screen->flush_frontbuffer(screen->base.screen, pipe, ptex, 0, 0, drawable, nrects, sub_box);
+ }
+ 
+@@ -491,7 +518,8 @@
+          dri_drawable_get_format(drawable, statts[i], &format, &bind);
+ 
+          /* if we don't do any present, no need for display targets */
+-         if (statts[i] != ST_ATTACHMENT_DEPTH_STENCIL && !screen->swrast_no_present)
++         if (statts[i] != ST_ATTACHMENT_DEPTH_STENCIL && !screen->swrast_no_present &&
++             !(screen->dev->type == PIPE_LOADER_DEVICE_PLATFORM && getenv("DENIALDROID_GPU_SHM")))
+             bind |= PIPE_BIND_DISPLAY_TARGET;
+ 
+          if (format == PIPE_FORMAT_NONE)
+@@ -614,6 +642,13 @@
+    }
+ 
+    bool success = false;
++#if defined(HAVE_ZINK) && defined(HAVE_DRI)
++   if (getenv("DENIALDROID_GPU_SHM")) {
++      if (!pipe_loader_vk_probe_dri(&screen->dev))
++         return NULL;
++      return pipe_loader_create_screen(screen->dev, driver_name_is_inferred);
++   }
++#endif
+ #ifdef HAVE_DRISW_KMS
+    if (screen->fd != -1)
+       success = pipe_loader_sw_probe_kms(&screen->dev, screen->fd);
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -559,7 +559,9 @@
+ 
+    /* Kopper won't work on Android without extra platform level support. */
+    dri2_dpy->kopper = dri2_dpy->driver_name && !strcmp(dri2_dpy->driver_name, "zink") &&
+-                      !debug_get_bool_option("LIBGL_KOPPER_DISABLE", false) && disp->Platform != _EGL_PLATFORM_ANDROID;
++                      !debug_get_bool_option("LIBGL_KOPPER_DISABLE", false) &&
++                      !(disp->Platform == _EGL_PLATFORM_WAYLAND && getenv("DENIALDROID_GPU_SHM")) &&
++                      disp->Platform != _EGL_PLATFORM_ANDROID;
+    dri2_dpy->swrast = (disp->Options.ForceSoftware && !dri2_dpy->kopper && strcmp(dri2_dpy->driver_name, "vmwgfx")) ||
+                       !dri2_dpy->driver_name || strstr(dri2_dpy->driver_name, "swrast");
+    dri2_dpy->swrast_not_kms = dri2_dpy->swrast && (!dri2_dpy->driver_name || strcmp(dri2_dpy->driver_name, "kms_swrast"));

@@ -62,3 +62,64 @@ cargo +1.98.0 check --locked --features flutter --bin deniald
 ## 阶段 3C 后续补丁
 
 参见 [HOST-GLES.md](HOST-GLES.md)：`0003-host-owned-gles-rgba-readback.patch` 接上真实 Denial 的 framebuffer storage 与 present callback、将真正的 RGBA8 含代际数据交付 `ReadyOutputFrame.host_rgba`，不借用 dummy DMA-BUF。`probe-host-gles.sh` 已真实通过 Mesa llvmpipe EGL/GLES FBO 分配和像素读回验证，完整 deniald type-check 通过。不声称 HostPresented event loop 或 Denial Mobile Shell 已在 Android 上运行。
+
+## 阶段 3D 首帧启动实验（开发中）
+
+`0005-host-presented-shell-startup.patch` 增加显式、限时的真正 `deniald` 启动路径：
+连接宿主 Wayland socket，协商 output geometry，构造实际 upstream
+WaylandFrontend、surfaceless EGL、官方 FlutterLauncher 和 host-presenter。
+它通过原本的 Flutter Engine 事件与输出队列提交真实帧，不进入 DRM/libseat
+会话初始化。原生 KMS 默认入口保持不变。
+
+`build-host-session.sh` 可使用 GNU/Linux 原生或 ARM64 交叉工具链、真实 Debian
+开发库和匹配架构的 `libdenialdroid_present.so` 构建该可执行文件。
+首次仅使用实际官方 AOT bundle，明确指定真实宿主 socket，例如：
+
+```sh
+DENIAL_SHELL_PROFILE=mobile LIBGL_ALWAYS_SOFTWARE=1 \
+DENIALDROID_HOST_DISPLAY=wayland-host \
+deniald --wayland --no-xwayland --no-polkit-agent \
+  --flutter-bundle /path/to/official/flutter --commit-seconds 30
+```
+
+此预览要求明确限时（最多 60 秒）或帧数，不提供可用的日常交互桌面。
+当前尚未接上完整的输入、旋转、应用窗口 scene/service 与宿主生命周期；
+遇到 resize 会明确退出。完整 Cargo 编译检查通过；链接/官方 Shell 实际运行
+和 Android 真机启动结果仍需后续验证。
+
+Android 管理界面的「官方 Denial Mobile Shell 首帧预览」需要先安装：
+真实 Debian Mesa 软件渲染及依赖、固定官方 ARM64 engine/AOT 软件包，和
+只用于提取正确 ICU 数据的同版本官方 amd64 包。需要网络与几百 MB 可用存储；
+下载包与关键候选文件 hash 均严格验证。安装不执行官方包的 maintainer scripts，
+保持原始 ARM bundle，不安装 x86 代码。之后可尝试真实 JNI/Wayland 之外的
+GNU/Linux `deniald` 进程；APK 不是仅靠静态截图的桌面。
+
+ARM64 构建依赖固定 Debian 13 trixie 20261221T000000Z 官方签名 snapshot 的
+ARM64 .deb（hash 清单 `arm64-debian-build-libs.sha256`）；使用实际 GNU
+GCC 14 sysroot、Rust 1.98.0 的 aarch64-unknown-linux-gnu std，链接全部
+真实系统库。补齐 transitive DT_NEEDED 依赖，不使用 stub。
+`prepare-preview-asset.sh` 将实际链接的 ELF strip 并验证 AArch64、GNU
+interpreter、64 KiB PT_LOAD、真实 presentation 库依赖，再复制成 APK asset。
+`deniald-preview` 不是 JNI 库，也不依赖 Android Bionic。
+
+## 阶段 3E：真实多点触控源码（未打包）
+
+`0006-host-wayland-touch-input.patch` 和 `presentation/denial_present.c`
+新增实际 wl_seat/wl_touch 客户端订阅、按代际验证的触控传输、原版
+FlutterRuntime InputQueue 及 engine process_input_batch。真实 C/Rust
+socketpair 协议测试已通过双指、时间回绕、resize/cancel 等场景。
+仅供当前官方 Shell 实验；尚未将触控分发给内部 Linux 应用窗口，
+不宣称真机输入已验证。不使用假 libinput 事件，且不将 Wayland
+的 wrapping 毫秒误作 Flutter 引擎单调时钟。
+
+本检查点保留已验证的 Dev3 预编译资产，不是 Dev4 APK。构建新预览时
+必须重新编译同一版本 GNU ARM64 presentation library、真实 deniald
+以及 APK，不能把旧 prebuilt 包装后宣称含触控功能。
+
+`0007-host-real-scene-publication.patch` 将真实上游 Wayland scene
+同步、现有窗口命令处理与 input layout 安装接入 host preview 的实际
+事件循环。官方 Shell 启动时即使没有客户窗口，也需要实际发布初始空
+窗口列表；不能依赖伪造窗口状态。输出控制发布器改为可选，KMS 入口
+保留原始行为，host 不伪造物理输出控制服务。该源码路径仍未证明内部
+Linux 窗口真正可用：应用启动调度、客户端输入路由、持续 frame tick
+及正确呈现反馈需继续实现；不将 host frame callback 冒称 KMS page flip。

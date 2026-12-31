@@ -31,8 +31,76 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
         // The Android process must never System.load() either glibc binary.
         installGuestAsset("libdenialdroid_present.so",false)
         installGuestAsset("denial-present-smoke",true)
+        installGuestAsset("gpu-wayland-probe",true)
+        installGuestAsset("guest-gpu-probe.py",false)
+        installGuestAsset("guest-app-render-policy.py",false)
+        installGuestAsset("start-guest-session.sh",false)
         fs.updateDns()
         GuestAccounts.ensure(fs.root.toPath())
+    }
+
+    // The real deniald is a GNU/Linux ELF and is never loaded as JNI.
+    fun prepareDenialPreview() {
+        installGuestAsset("deniald-preview",true)
+        installGuestAsset("install-denial-preview.sh",false)
+    }
+
+    fun installDenialPreview(emit:(String)->Unit):Int {
+        prepareDenialPreview()
+        val update=refreshApt(emit)
+        if(update!=0)return update
+        return run(true,listOf("/bin/sh","/run/denialdroid/install-denial-preview.sh"),emit,false)
+    }
+
+    fun installDenialApps(emit:(String)->Unit):Int {
+        prepareDenialPreview()
+        installGuestAsset("install-denial-apps.sh",false)
+        if(!File(fs.root,"opt/denialdroid/official-0.7.14/bundle/lib/libapp.so").isFile){
+            emit("请先安装官方 Denial Shell。")
+            return 1
+        }
+        val update=refreshApt(emit)
+        if(update!=0)return update
+        return run(true,listOf("/bin/sh","/run/denialdroid/install-denial-apps.sh"),emit,false)
+    }
+
+    fun ensureGraphicsDependencies(emit:(String)->Unit, gpu:Boolean):Int {
+        val packages=linkedSetOf<String>()
+        if(!File(fs.root,"usr/lib/aarch64-linux-gnu/libwayland-cursor.so.0").exists())packages.add("libwayland-cursor0")
+        if(!File(fs.root,"usr/lib/aarch64-linux-gnu/libwayland-egl.so.1").exists())packages.add("libwayland-egl1")
+        if(!File(fs.root,"usr/bin/dbus-daemon").canExecute()||!File(fs.root,"usr/bin/dbus-run-session").canExecute())packages.add("dbus")
+        if(!File(fs.root,"usr/bin/python3").canExecute())packages.add("python3-minimal")
+        if(gpu){
+            if(File(fs.root,"usr/share/vulkan/icd.d").listFiles()?.none { it.isFile && it.name.startsWith("lvp_icd") } != false)packages.add("mesa-vulkan-drivers")
+            for((path,pkg) in listOf("libvulkan.so.1" to "libvulkan1","libzstd.so.1" to "libzstd1",
+                "libelf.so.1" to "libelf1t64","libexpat.so.1" to "libexpat1","libudev.so.1" to "libudev1","libstdc++.so.6" to "libstdc++6")){
+                if(!File(fs.root,"usr/lib/aarch64-linux-gnu/$path").exists())packages.add(pkg)
+            }
+        }
+        if(packages.isEmpty())return 0
+        emit("安装缺失的真实 Debian 图形依赖："+packages.joinToString(" "))
+        val update=refreshApt(emit)
+        if(update!=0)return update
+        return run(true,listOf("/usr/bin/apt-get","install","-y","--no-install-recommends")+packages,emit,false)
+    }
+
+    fun installGuestGpu(emit:(String)->Unit):Int {
+        val names=context.assets.list("")?.toSet().orEmpty()
+        val required=listOf("mesa-kgsl-26.1.0.tar.gz","mesa-kgsl-26.1.0.tar.gz.sha256","install-guest-gpu.sh")
+        if(!names.containsAll(required)){
+            emit("来宾 GPU 驱动工件未包含，拒绝宣称 GPU 可用。")
+            return 1
+        }
+        required.forEach{installGuestAsset(it,false)}
+        return run(true,listOf("/bin/sh","/run/denialdroid/install-guest-gpu.sh"),emit,false)
+    }
+
+    fun installWsiDriver(emit:(String)->Unit):Int {
+        val required=listOf("mesa-gpu-shm1.tar.gz","mesa-gpu-shm1.tar.gz.sha256","install-gpu-shm.sh")
+        val names=context.assets.list("")?.toSet().orEmpty()
+        if(!names.containsAll(required)){emit("Guest Wayland WSI patched driver absent; skip full GPU");return 1}
+        required.forEach{installGuestAsset(it,false)}
+        return run(true,listOf("/bin/sh","/run/denialdroid/install-gpu-shm.sh"),emit,false)
     }
 
     private fun installGuestAsset(name:String,executable:Boolean){
@@ -59,6 +127,7 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
         val id=if(rootMode) "0:0" else "1000:1000"
         val home=if(rootMode) "/root" else "/home/user"
         val shell=if(File(fs.root,"usr/bin/zsh").exists()) "/usr/bin/zsh" else "/bin/bash"
+        val exchange=SharedFiles.directory(fs.base.toPath())
         val displayBind=if(graphicsDir!=null) listOf("--bind=${graphicsDir.absolutePath}:/run/user/1000") else emptyList()
         val displayEnv=if(graphicsDir!=null) listOf("XDG_RUNTIME_DIR=/run/user/1000","WAYLAND_DISPLAY=wayland-0","GDK_BACKEND=wayland","QT_QPA_PLATFORM=wayland") else emptyList()
         return (listOf(proot.absolutePath, "--kill-on-exit", "--link2symlink", "--sysvipc", "-L",
@@ -66,13 +135,25 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
             "--cwd=${if(useHome) home else "/"}",
             "--bind=/dev", "--bind=/proc", "--bind=/sys",
             "--bind=${provision.absolutePath}:/run/denialdroid",
-            "--bind=${shm.absolutePath}:/dev/shm") + displayBind + listOf(
+            "--bind=${shm.absolutePath}:/dev/shm", "--bind=$exchange:${SharedFiles.guestPath}") + displayBind + listOf(
             "/usr/bin/env", "-i",
             "HOME=$home", "USER=${if(rootMode) "root" else "user"}", "LOGNAME=${if(rootMode) "root" else "user"}",
             "SHELL=$shell", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "LANG=C.UTF-8", "TERM=xterm-256color", "TMPDIR=/tmp", "DEBIAN_FRONTEND=noninteractive"
+            "LANG=C.UTF-8", "TERM=xterm-256color", "TMPDIR=/tmp", "DEBIAN_FRONTEND=noninteractive",
+            "TZ=${guestTimezone()}"
         ) + displayEnv + command).toTypedArray()
     }
+    /** Use the Android device's actual timezone without touching guest files.
+     * Fall back to a POSIX current-offset TZ only when the zoneinfo is missing. */
+    private fun guestTimezone(): String {
+        val zone=java.util.TimeZone.getDefault()
+        val id=zone.id
+        if(id.split('/').none{it==".."||it=="."||it.isEmpty()} &&
+            id.matches(Regex("[A-Za-z0-9_+./-]+")) &&
+            File(fs.root,"usr/share/zoneinfo/$id").isFile) return id
+        return GuestTimezone.posixOffset(zone.getOffset(System.currentTimeMillis()))
+    }
+
     fun shell(rootMode:Boolean): Array<String> =
         args(rootMode,listOf(if(File(fs.root,"usr/bin/zsh").exists()) "/usr/bin/zsh" else "/bin/bash","-l"),
             useHome=rootMode || File(fs.root,"home/user").isDirectory)
@@ -87,8 +168,13 @@ class LinuxRuntime(private val context: Context, val fs: RootfsManager) {
             p.inputStream.bufferedReader().useLines { lines -> lines.forEach { line -> emit(line) } }
             return p.waitFor()
         } finally {
-            if(p.isAlive) { p.destroy(); if(!p.waitFor(2,TimeUnit.SECONDS)) p.destroyForcibly() }
-            current=null
+            try{
+                if(p.isAlive){
+                    p.destroy()
+                    try{if(!p.waitFor(2,TimeUnit.SECONDS))p.destroyForcibly()}
+                    catch(_:InterruptedException){p.destroyForcibly();Thread.currentThread().interrupt()}
+                }
+            }finally{current=null}
         }
     }
 

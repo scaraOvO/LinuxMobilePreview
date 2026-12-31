@@ -77,3 +77,20 @@ No source changes after commit freeze. Stage3C uses actual CPU RGBA source pixel
 - Remaining: actual host startup/event-loop and pool recreation wiring, seat/input
   mapping and Flutter Mobile Shell runtime verification. Cargo check is not a
   complete link or a running Android Denial build.
+
+### Dev10
+Fresh direct Android SDK/NDK/Kotlin/D8 build: 13 JVM tests passed. Four Python compatibility-policy tests passed. APK signed by the same Dev4–9 preview certificate; 16 KiB zipalign verification passed. Dev9 physical-device logs verify actual guest Turnip/Zink compositor and both D-Bus replies; Dev10 mixed application mode is not yet physically tested. No Denial Rust binary changes in Dev10.
+
+### Dev11
+Fresh direct Android SDK/NDK/Kotlin/D8 build: 21 JVM tests passed (previous 13 + 5 geometry + 3 log), 4 existing Python compatibility-policy tests passed. Same Denial and Mesa artifacts as Dev10. True immersion and document-picker interactions require Android hardware validation; no claims of device test.
+
+### Dev12 Android host recovery
+Fresh direct Android build produced an APK with a normal window (adjustResize), an explicitly optional immersive setting, local exception capture and Android historical process-exit diagnostics. 21 JVM tests and 4 existing Python tests passed. Manifest package, MainActivity, GraphicsActivity and PreviewApplication class names checked. No attached Android device; no end-to-end launch claim.
+### Dev12 guest rendering
+15 upstream patches applied cleanly to pinned commit; full ARM64 GNU deniald compiled with official Rust 1.98 and locked dependencies. Actual extracted production helper tested with Mesa GLES3: dirty PBO, row length, skip rows/pixels and alignment restored; exact 16 RGBA bytes and invalid-size rejection. Sparse alpha test passes. The new 51 MiB stripped AArch64 guest ELF SHA-256 is 152de02d3bafb64066275729120363298ddd6c220c644b734678daba1bec57a8, GNU loader, PT_LOAD 64KiB, real presentation library and touch ABI verified. APK combines newly compiled Dev12 host classes with final guest artifact, compares every asset and signed certificate. No Snapdragon window visibility claim before device validation.
+
+### Dev13
+Real Dev12 device evidence: both pure software and mixed Shell GPU/application software show windows; all-Turnip application path remains transparent. Dev13 uses actual Mesa WSI buffer blit/SHM copy selection only if an independently cross-built GNU AArch64 EGL client verifies hardware renderer, actual GL readback, frame feedback and host server receives both real expected colors in order. The probe ELF links GNU libc, genuine EGL/GLES and Wayland libraries, SHA256 6db90566206adc5b21467f7fc185a018c43735b9c27a25c45283d10fa143782a. Host actual llvmpipe Wayland integration: frame callbacks 1,2, SHM color sequence mask=3, child exit 0 (explicit host-only software renderer acceptance). Native verifier unit tests and existing Wayland protocol tests pass. 21 JVM tests passed. No physical Snapdragon all-GPU test yet.
+
+### Dev14
+Authentic Dev13 Snapdragon evidence: EGL hardware window GL readback and both Wayland callbacks succeeded, host SHM sequence mask=0; compatibility fallback showed nonzero alpha Settings buffer. Backported upstream Mesa KGSL allocation flag detection and a forced-GPU CPU-present uncached coherent WSI preference; wait error propagated; mapped pixel trace limited to test process. Cross-built only Vulkan ICD, 703/703 compilation targets using verified Mesa 26.1.0 and signed Debian ARM64 dependencies. Actual ELF SHA256 4c792eca07cd3c230ab8caf5abfb9c939c2e304c0af33e44a420b4c3b309a51c; 16KiB LOAD and Vulkan ICD exported symbols checked. Verified isolated archive SHA256 8dec1a5c531c2b1bd1e817f5a8c7069c6e35e7bc07037c6d0a6788d7826c24a7. Real archive install/reuse/tamper rejection passed without modifying old driver; production memory selection regression harness passed. 21 Android JVM tests and 5 Python guest policy tests passed. Original renderer retained, experimental new ICD used only for child apps after actual hardware probe. Device remains untested for Dev14.

@@ -1,0 +1,71 @@
+From 5f90000d796a0ae9087106ba67b1126cce0cf9d1 Mon Sep 17 00:00:00 2001
+From: DenialDroid contributors <contributors@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 08:06:06 +0900
+Subject: [PATCH] Publish the genuine initial Wayland scene in hosted Flutter
+ sessions without fake output control
+
+---
+ compositor/src/bin/deniald/flutter_event_loop.rs |  2 +-
+ compositor/src/bin/deniald/flutter_scene_sync.rs | 10 +++++++---
+ compositor/src/bin/deniald/host_session.rs       |  7 +++++++
+ 3 files changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/compositor/src/bin/deniald/flutter_event_loop.rs b/compositor/src/bin/deniald/flutter_event_loop.rs
+index c1e23329..9e5d40c9 100644
+--- a/compositor/src/bin/deniald/flutter_event_loop.rs
++++ b/compositor/src/bin/deniald/flutter_event_loop.rs
+@@ -317,7 +317,7 @@ fn synchronize_flutter_scene_and_input(
+     if background_services_due {
+         synchronize_flutter_window_management(runtime, events)?;
+     }
+-    synchronize_flutter_scene(output_control, runtime, events)?;
++    synchronize_flutter_scene(Some(output_control), runtime, events)?;
+     synchronize_flutter_input_layout(runtime, events)?;
+     synchronize_wayland_cursor(runtime, events)
+ }
+diff --git a/compositor/src/bin/deniald/flutter_scene_sync.rs b/compositor/src/bin/deniald/flutter_scene_sync.rs
+index 63e90837..16a97beb 100644
+--- a/compositor/src/bin/deniald/flutter_scene_sync.rs
++++ b/compositor/src/bin/deniald/flutter_scene_sync.rs
+@@ -82,7 +82,10 @@ fn same_wallpaper_candidates(
+ }
+ 
+ pub(super) fn synchronize_flutter_scene(
+-    output_control: &output_control::OutputControlPublisher,
++    // A nested host has no physical output-control service. Preserve the
++    // actual shell/window/texture synchronization without fabricating a
++    // DRM control snapshot or claiming hardware wallpaper publication.
++    output_control: Option<&output_control::OutputControlPublisher>,
+     runtime: &mut flutter_runtime::FlutterRuntime,
+     events: &mut RuntimeState,
+ ) -> Result<(), Box<dyn Error>> {
+@@ -160,8 +163,9 @@ pub(super) fn synchronize_flutter_scene(
+     )?;
+     if window_snapshot_changed {
+         let current_windows = runtime.published_window_descriptions();
+-        if !output_control.has_published_wallpaper()
+-            || !same_wallpaper_candidates(&windows, current_windows)
++        if let Some(output_control) = output_control
++            && (!output_control.has_published_wallpaper()
++                || !same_wallpaper_candidates(&windows, current_windows))
+         {
+             output_control.publish_wallpaper(current_windows);
+         }
+diff --git a/compositor/src/bin/deniald/host_session.rs b/compositor/src/bin/deniald/host_session.rs
+index ae74554c..001cd098 100644
+--- a/compositor/src/bin/deniald/host_session.rs
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -91,6 +91,13 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+             let mut events=std::mem::take(&mut state.flutter_events);
+             runtime.observe_frame_ready_events(&mut events);
+             runtime.process_events(events)?;
++            // Real upstream scene startup is required even when no Linux
++            // client is mapped: the initial empty publication establishes
++            // Flutter's authoritative window list. Do not invent a KMS
++            // OutputControlPublisher for this software preview.
++            flutter_settings_sync::synchronize_flutter_window_commands(&mut runtime,&mut state)?;
++            flutter_scene_sync::synchronize_flutter_scene(None,&mut runtime,&mut state)?;
++            flutter_scene_sync::synchronize_flutter_input_layout(&mut runtime,&mut state)?;
+             for event in presenter.dispatch(&runtime,&host,Duration::ZERO)? {
+                 match event {
+                     HostPresentationEvent::Complete{current:true,..}=>{

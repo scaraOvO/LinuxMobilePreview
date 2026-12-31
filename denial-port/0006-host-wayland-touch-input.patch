@@ -1,0 +1,253 @@
+From 4412b6abf0d0dfaac1f41957728727bfccf7a2b3 Mon Sep 17 00:00:00 2001
+From: DenialDroid contributors <contributors@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 08:03:47 +0900
+Subject: [PATCH] Route genuine host Wayland touch contacts into official
+ Flutter input queue
+
+---
+ .../src/bin/deniald/flutter_runtime/input.rs  | 66 +++++++++++++++++++
+ .../src/bin/deniald/host_present_transport.rs | 42 ++++++++++++
+ compositor/src/bin/deniald/host_presenter.rs  | 11 +++-
+ compositor/src/bin/deniald/host_session.rs    |  6 ++
+ 4 files changed, 124 insertions(+), 1 deletion(-)
+
+diff --git a/compositor/src/bin/deniald/flutter_runtime/input.rs b/compositor/src/bin/deniald/flutter_runtime/input.rs
+index 0a7172ad..60ce1a79 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/input.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/input.rs
+@@ -405,6 +405,40 @@ impl InputQueue {
+         }
+     }
+ 
++    /// Direct surface-local contact from the genuine nested Wayland seat.
++    /// A wl_touch timestamp has an unspecified origin and wraps at 32 bits;
++    /// leave sampled_at unset so the Flutter engine uses its own clock.
++    /// Only the official shell receives these first-preview contacts.
++    #[cfg(feature = "host-presented")]
++    pub(crate) fn handle_host_touch(&mut self, event: crate::host_present_transport::TouchEvent) {
++        use crate::host_present_transport::TouchKind;
++        if !(0..32).contains(&event.slot) || !event.x.is_finite() || !event.y.is_finite() {
++            return;
++        }
++        let device = touch_device_from_slot(event.slot);
++        let (x,y) = self.clamp_to_view(event.x,event.y);
++        match event.kind {
++            TouchKind::Down => {
++                if self.touch_positions.contains_key(&device) { return; }
++                self.touch_positions.insert(device,(x,y));
++                for phase in [sys::FlutterPointerPhase_kAdd,sys::FlutterPointerPhase_kDown] {
++                    self.push_touch(phase,x,y,device,false,None);
++                }
++            }
++            TouchKind::Motion => {
++                if !self.touch_positions.contains_key(&device) { return; }
++                self.touch_positions.insert(device,(x,y));
++                self.push_touch(sys::FlutterPointerPhase_kMove,x,y,device,true,None);
++            }
++            TouchKind::Up | TouchKind::Cancel => {
++                let Some((last_x,last_y))=self.touch_positions.remove(&device) else {return;};
++                let phase=if event.kind==TouchKind::Up {sys::FlutterPointerPhase_kUp} else {sys::FlutterPointerPhase_kCancel};
++                self.push_touch(phase,last_x,last_y,device,false,None);
++                self.push_touch(sys::FlutterPointerPhase_kRemove,last_x,last_y,device,false,None);
++            }
++        }
++    }
++
+     /// Aligns Flutter's mouse state to the compositor-owned desktop position.
+     ///
+     /// This does not emit an event or start a Flutter device lifecycle. It is
+@@ -1047,6 +1081,38 @@ mod stylus_tests {
+             .collect()
+     }
+ 
++    #[cfg(feature = "host-presented")]
++    #[test]
++    fn genuine_host_touch_lifecycles_do_not_invent_sample_time_or_spurious_contact() {
++        use crate::host_present_transport::{TouchEvent,TouchKind};
++        let mut queue=InputQueue::new(PixelSize::new(100,100));
++        let event=|kind,slot,x,y| TouchEvent {
++            kind,slot,x,y,surface_generation:1,topology_epoch:1,host_id:slot+31,time_ms:u32::MAX,
++        };
++        queue.handle_host_touch(event(TouchKind::Motion,0,5.,5.));
++        assert!(pointers(&mut queue).is_empty());
++        queue.handle_host_touch(event(TouchKind::Down,0,10.,20.));
++        queue.handle_host_touch(event(TouchKind::Down,1,30.,40.));
++        queue.handle_host_touch(event(TouchKind::Motion,0,150.,50.));
++        queue.handle_host_touch(event(TouchKind::Up,1,0.,0.));
++        queue.handle_host_touch(event(TouchKind::Cancel,0,0.,0.));
++        queue.handle_host_touch(event(TouchKind::Up,0,0.,0.));
++        let events=pointers(&mut queue);
++        assert_eq!(events.iter().map(|e|e.phase).collect::<Vec<_>>(),[
++            sys::FlutterPointerPhase_kAdd,sys::FlutterPointerPhase_kDown,
++            sys::FlutterPointerPhase_kAdd,sys::FlutterPointerPhase_kDown,
++            sys::FlutterPointerPhase_kMove,sys::FlutterPointerPhase_kUp,
++            sys::FlutterPointerPhase_kRemove,sys::FlutterPointerPhase_kCancel,
++            sys::FlutterPointerPhase_kRemove,
++        ]);
++        assert_eq!((events[4].x,events[4].y),(100.,50.));
++        assert_eq!((events[5].x,events[5].y),(30.,40.));
++        assert_eq!((events[7].x,events[7].y),(100.,50.));
++        assert!(events.iter().all(|e|e.sampled_at_micros.is_none()));
++        assert_ne!(events[0].device,events[2].device);
++        assert!(queue.touch_positions.is_empty());
++    }
++
+     #[test]
+     fn a_pen_on_the_shell_is_a_stylus_contact_taps_accept() {
+         let mut queue = InputQueue::new(PixelSize::new(100, 100));
+diff --git a/compositor/src/bin/deniald/host_present_transport.rs b/compositor/src/bin/deniald/host_present_transport.rs
+index aa2fb818..d04b5989 100644
+--- a/compositor/src/bin/deniald/host_present_transport.rs
++++ b/compositor/src/bin/deniald/host_present_transport.rs
+@@ -26,11 +26,31 @@ pub struct Geometry {
+     pub height: u32,
+ }
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum TouchKind { Down, Up, Motion, Cancel }
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct TouchEvent {
++    pub surface_generation:u64,
++    pub topology_epoch:u64,
++    pub kind:TouchKind,
++    pub slot:i32,
++    pub host_id:i32,
++    pub time_ms:u32,
++    pub x:f64,
++    pub y:f64,
++}
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct RawTouchEvent {
++    surface_generation:u64,topology_epoch:u64,
++    kind:u32,slot:i32,host_id:i32,time_ms:u32,x:f64,y:f64,
++}
++#[derive(Clone, Copy, Debug, PartialEq)]
+ pub enum Event {
+     Configured(Geometry),
+     /// A genuine Wayland frame callback, not scanout timing or display proof.
+     FrameReady { id: FrameId, host_callback_ms: u32 },
+     BufferRetired(FrameId),
++    Touch(TouchEvent),
+     Closed,
+ }
+ #[repr(C)] struct RawSink { _private: [u8; 0] }
+@@ -48,6 +68,7 @@ unsafe extern "C" {
+     fn dwp_dispatch(s: *mut RawSink, timeout: c_int) -> c_int;
+     fn dwp_submit(s: *mut RawSink, id: FrameId, pixels: *const u8, w: c_int, h: c_int, stride: usize) -> c_int;
+     fn dwp_close(s: *mut RawSink);
++    fn dwp_enable_touch(s:*mut RawSink, cb:unsafe extern "C" fn(*mut c_void, RawTouchEvent), ctx:*mut c_void)->c_int;
+ }
+ #[derive(Default)]
+ struct Context { events: VecDeque<Event>, overflow: bool }
+@@ -76,6 +97,20 @@ unsafe extern "C" fn closed(ctx:*mut c_void) {
+     // SAFETY: same stable callback context as configured().
+     unsafe {&mut *ctx.cast::<Context>()}.push(Event::Closed);
+ }
++unsafe extern "C" fn touch(ctx:*mut c_void,e:RawTouchEvent) {
++    // SAFETY: the sink and opt-in touch callback share the stable owner-thread
++    // Context; the C event is copied by value and contains no borrowed data.
++    let ctx=unsafe {&mut *ctx.cast::<Context>()};
++    let kind=match e.kind {
++        0=>TouchKind::Down,1=>TouchKind::Up,2=>TouchKind::Motion,3=>TouchKind::Cancel,
++        _=>{ctx.overflow=true;return}
++    };
++    if !(0..32).contains(&e.slot)||!e.x.is_finite()||!e.y.is_finite()||e.surface_generation==0||e.topology_epoch==0 {
++        ctx.overflow=true;return
++    }
++    ctx.push(Event::Touch(TouchEvent{surface_generation:e.surface_generation,topology_epoch:e.topology_epoch,
++        kind,slot:e.slot,host_id:e.host_id,time_ms:e.time_ms,x:e.x,y:e.y}));
++}
+ fn callbacks()->Callbacks { Callbacks{geometry:configured,ready,retired,closed} }
+ /// !Send and !Sync: drive this handle only from the Denial event-loop owner.
+ pub struct Sink { raw: NonNull<RawSink>, context:Box<Context>, _owner:PhantomData<Rc<()>> }
+@@ -122,6 +157,13 @@ impl Sink {
+         let result=unsafe{dwp_submit(self.raw.as_ptr(),id,rgba.as_ptr(),width as i32,height as i32,stride)};
+         if result==0 {Ok(())}else{Err(io::Error::last_os_error())}
+     }
++    /// Request actual host wl_seat touch events; old output-only clients
++    /// retain their original C ABI and never bind the seat.
++    pub fn enable_touch(&mut self)->io::Result<()>{
++        // SAFETY: the stable Box outlives the live C sink.
++        let rc=unsafe{dwp_enable_touch(self.raw.as_ptr(),touch,(&mut *self.context as *mut Context).cast())};
++        if rc==0 {Ok(())}else{Err(io::Error::last_os_error())}
++    }
+     pub fn event(&mut self)->Option<Event>{self.context.events.pop_front()}
+ }
+ impl Drop for Sink {
+diff --git a/compositor/src/bin/deniald/host_presenter.rs b/compositor/src/bin/deniald/host_presenter.rs
+index 98482bda..24eb63a5 100644
+--- a/compositor/src/bin/deniald/host_presenter.rs
++++ b/compositor/src/bin/deniald/host_presenter.rs
+@@ -5,7 +5,7 @@
+ //! runtime/targets and call this module rather than KMS output_scheduler.
+ #![allow(dead_code)]
+ use crate::flutter_runtime::{FlutterRuntime, ReadyOutputFrame};
+-use crate::host_present_transport::{Event, FrameId, Geometry, Sink};
++use crate::host_present_transport::{Event, FrameId, Geometry, Sink, TouchEvent};
+ use denial_core::host_output::HostOutput;
+ use denial_core::topology::OutputId;
+ use std::collections::BTreeMap;
+@@ -53,6 +53,7 @@ pub(crate) enum HostPresentationEvent {
+     /// Frame contents/readback allocation have been dropped after submit;
+     /// remaining metadata/feedback is passed to the future host event loop.
+     Complete {frame:ReadyOutputFrame,host_callback_ms:u32,current:bool},
++    Touch(TouchEvent),
+     Closed,
+ }
+ #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+@@ -85,6 +86,7 @@ impl HostPresenter {
+         }
+         Err("host did not configure within timeout".into())
+     }
++    pub(crate) fn enable_touch(&mut self)->io::Result<()> { self.sink.enable_touch() }
+     pub(crate) fn drained(&self)->bool{self.pending.is_none()&&self.flight.is_empty()}
+     /// Only after outstanding references are drained and the *real* Denial
+     /// frontend topology/targets reflect the new configure.
+@@ -114,6 +116,13 @@ impl HostPresenter {
+                     runtime.release_output(f.frame.output_id,f.frame.index)?;
+                     f.retired=true;
+                 },
++                Event::Touch(touch)=>{
++                    if self.map.is_some_and(|m|m.wayland.surface_generation==touch.surface_generation
++                        && m.wayland.topology_epoch==touch.topology_epoch
++                        && host.accepts_present(touch.surface_generation,m.denial_epoch)) {
++                        events.push(HostPresentationEvent::Touch(touch));
++                    }
++                },
+                 Event::Closed=>{self.map=None;events.push(HostPresentationEvent::Closed)}
+             }
+         }
+diff --git a/compositor/src/bin/deniald/host_session.rs b/compositor/src/bin/deniald/host_session.rs
+index 6f52078e..ae74554c 100644
+--- a/compositor/src/bin/deniald/host_session.rs
++++ b/compositor/src/bin/deniald/host_session.rs
+@@ -80,6 +80,7 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+     };
+     let result=(||->Result<(),Box<dyn Error>>{
+         runtime.set_outputs_visible(true)?;
++        presenter.enable_touch()?;
+         let start=Instant::now();
+         let mut completed=0u64;
+         while start.elapsed()<duration {
+@@ -99,9 +100,11 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+                     HostPresentationEvent::Complete{current:false,..}=>{},
+                     HostPresentationEvent::Geometry(next) if next==configured=>{},
+                     HostPresentationEvent::Geometry(_)=>return Err("host resized during first-frame preview; restart at new geometry".into()),
++                    HostPresentationEvent::Touch(event)=>state.flutter_input.handle_host_touch(event),
+                     HostPresentationEvent::Closed=>return Err("host display closed".into()),
+                 }
+             }
++            runtime.process_input_batch(&mut state.flutter_input)?;
+             if frames.is_some_and(|n|completed>=n){return Ok(())}
+             while matches!(presenter.submit_next(&mut runtime,&host)?,Submit::Submitted) {}
+             // Readiness comes from actual events; bound the initial polling
+@@ -113,6 +116,9 @@ pub(super) fn run(options: Options, display: OsString) -> Result<(), Box<dyn Err
+         if frames.is_some_and(|n|completed<n){return Err(format!("only {completed} official Flutter outputs acknowledged").into())}
+         Ok(())
+     })();
++    state.flutter_input.cancel_device_lifecycles(false,true);
++    // Retire any fingers before stopping the actual Flutter Engine.
++    let _=runtime.process_input_batch(&mut state.flutter_input);
+     let retire=presenter.shutdown(&runtime);
+     let stop=runtime.shutdown();
+     result?;
